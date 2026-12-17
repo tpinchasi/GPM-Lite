@@ -1,0 +1,244 @@
+name: CI
+
+# What runs when. The repository is public, so standard Linux runners cost nothing; the suite is
+# split into shares run side by side for a quicker answer. Windows still runs only its own tests.
+#
+# - every pull request, and every push to main: the default suite on one Python in sixteen
+#   shares, lint, the secret scan, the dependency audit, and the no-spending guard — about a
+#   minute and a half — and on Windows, the tests written to hold on every system; a pull request
+#   also gets the version check, against its base;
+# - a pull request that changes only documentation: the secret scan and the version check alone,
+#   and the simulation if it is labelled (see `changes` below);
+# - a pull request labelled `simulation`: the whole-pool simulation as well — the gate for a
+#   change to the supervisor's renting, allocation or recovery, which is where a long run finds
+#   what a unit test cannot;
+# - every Monday, and on request: everything, on every supported Python.
+on:
+  pull_request:
+    # `labeled`, so that putting the `simulation` label on an open pull request runs it.
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+# A new push to the same pull request supersedes the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Read-only, and stated rather than inherited: the secret scan asks GitHub which commits a pull
+# request contains, and without this it is refused and the job fails on every run.
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  changes:
+    # Whether a pull request changes anything but documentation. The jobs that test the code
+    # skip one that changes only Markdown files and what is under docs/; the secret scan still
+    # runs, because a key pasted into a document is published too. A document something reads
+    # counts as code: SECURITY.md and docs/quickstart-renting.md (tests/test_threat_model.py),
+    # and the three packages' READMEs (their pyproject's `readme`, read when they are built). A
+    # new test that reads a document must add it to the list below by hand. A move is read as a
+    # deletion and an addition, so a file moved into docs/ still counts where it came from. The
+    # weekly and on-request runs always test everything.
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: look
+        name: does this change anything but documentation
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # The checkout is the pull request merged into its base: its first parent is the base.
+          changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+          code=false
+          [ -z "$changed" ] && code=true
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              SECURITY.md|docs/quickstart-renting.md|client/README.md|agent/README.md) code=true ;;
+              *.md|docs/*) ;;
+              *) code=true ;;
+            esac
+          done <<< "$changed"
+          echo "$changed"
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  tests:
+    # The whole default suite runs with no GPU and no cloud account — that is the point of the
+    # fake provider and the fake engine, and CI is where it stays true. One Python per pull
+    # request and push; every supported one on the weekly and on-request runs.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      # A share failing does not stop the others: one run shows every failure.
+      fail-fast: false
+      matrix:
+        python: ${{ (github.event_name == 'pull_request' || github.event_name == 'push') && fromJSON('["3.12"]') || fromJSON('["3.11", "3.12", "3.13"]') }}
+        # The suite in sixteen shares run side by side (tests/conftest.py): one job took six
+        # minutes on its runner's four cores. Past this, each job's own start (~30 s) is most of
+        # its time, and a free account runs at most 20 jobs at once.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install ${{ matrix.python }}
+      - run: uv sync --python ${{ matrix.python }}
+      # In parallel, one process per core (pytest-xdist, a dev dependency): the suite took 18
+      # minutes run one test at a time. A test must not lean on running alone, nor on another
+      # test having run before it in the same job.
+      - run: uv run pytest -q -n auto
+        env:
+          GPM_TEST_SHARD: ${{ matrix.shard }}/16
+
+  windows:
+    # The pool, the client and the agent run on Windows too: the router and supervisor under an
+    # embeddable Python, with no console under pythonw, and the agent on an operator's own PC
+    # (D154, D163). Windows minutes cost twice Linux's, so this runs the tests written to hold on
+    # every system — processes, the pool's secrets, the agent on Windows — not the whole suite.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --python 3.12
+      - run: uv run pytest -q tests/test_processes.py tests/test_server_on_windows.py tests/test_windows_folders.py tests/test_agent_failure_backoff.py tests/test_agent_failure_recovery.py
+
+  simulation:
+    # A whole pool — real router, real supervisor — against a market that moves under it, for
+    # long enough that hosts are rented, paused, woken and given up. Slower than the unit
+    # suite by design (ten minutes), so it runs on the weekly and on-request runs, and on a
+    # pull request only when it carries the `simulation` label — the gate for a change to
+    # renting, allocation or recovery.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'simulation')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync
+      - run: uv run pytest -m simulation -q
+
+  versions:
+    # A package whose source changed in a pull request must say so in its version: a consumer
+    # cannot tell what it has otherwise. Doc-only and test-only changes are not packages. Compared
+    # with the pull request's base; the first release (every package at 0.1.0) has none to raise.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: every package whose source changed has a new version
+        run: |
+          git fetch -q origin "${{ github.base_ref }}"
+          base="origin/${{ github.base_ref }}"
+          missing=""
+          for package in client server agent; do
+            if git diff --quiet "$base"...HEAD -- "$package/src"; then continue; fi
+            if git diff "$base"...HEAD -- "$package/pyproject.toml" | grep -q '^+version'; then
+              echo "$package: source changed, version raised"
+            else
+              echo "$package: source changed and its version did not"
+              missing="$missing $package"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "Raise the version in:$missing (and say what changed in CHANGELOG.md)"
+            exit 1
+          fi
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uvx ruff check client/src server/src agent/src tests
+      # The console is never imported by Python, so only a JavaScript parser can tell us it
+      # still parses. A syntax error there is total: the page draws nothing at all.
+      - run: node --check server/src/gpm_server/console/static/app.js
+
+  no-spending-in-ci:
+    # A test that could reach a real provider must not exist in the default suite. If this job
+    # ever fails, something that can spend money became reachable without an opt-in marker.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - name: the default suite names no real provider
+        run: |
+          uv run python - <<'PY'
+          import subprocess, sys
+          collected = subprocess.run(
+              ["uv", "run", "pytest", "--collect-only", "-q"],
+              capture_output=True, text=True, check=True,
+          ).stdout
+          assert "integration" not in collected, "an integration test is in the default suite"
+          print("default suite:", collected.strip().splitlines()[-1])
+          PY
+      - name: no provider credential is read anywhere in the default suite
+        run: |
+          uv run python - <<'PY'
+          import pathlib, re, sys
+
+          # A test may *assert* the account credential is absent — that is the threat model
+          # holding itself to account. What must never appear is a test that **supplies** one:
+          # anything that sets it, or reads it out of the environment.
+          supplies = re.compile(r"(setenv|environ\s*\[|environ\.get|getenv|putenv)[^\n]*VAST_API_KEY")
+          offenders = []
+          for path in pathlib.Path("tests").rglob("*.py"):
+              if path.name == "test_vast_provider.py":
+                  continue  # the provider's own unit tests, which never reach a network
+              for number, line in enumerate(path.read_text().splitlines(), 1):
+                  if supplies.search(line) and "delenv" not in line:
+                      offenders.append(f"{path}:{number}: {line.strip()}")
+          if offenders:
+              print("a default test supplies a provider credential:", *offenders, sep="\n  ")
+              sys.exit(1)
+          print("no default test supplies a provider credential")
+          PY
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependencies:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      # What this project actually depends on, from the lock file — not whatever the runner's
+      # own python happens to carry, which is what `pip-audit` finds when pointed at a system
+      # interpreter (and which failed here on a kernel-tracing package that is not on PyPI).
+      - run: uv export --no-dev --no-emit-workspace --format requirements-txt > locked.txt
+      - run: uvx pip-audit --strict -r locked.txt

@@ -1,0 +1,308 @@
+"""A program's own workload (D117, docs/spec/workloads.md §11).
+
+    pool = WorkloadProvisioner(base_url, provisioning_key)
+    with pool.workload(model="gemma4:31b", latency_s=20, parallel=16, hours=6, max_spend=25) as w:
+        reply = w.client.chat("gemma4:31b", [...])
+
+The workload's key is made here and only its hash is sent: the pool never holds the key. The
+pool knows a create by that hash, so one whose answer was lost is sent again until it is heard —
+it is the same request, and one workload. Leaving the block ends the workload; a program that is
+killed leaves it to the pool's idle cutoff once it serves, or to its lease.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+import ssl
+import time
+from typing import Any, Mapping, Optional, Union
+
+import httpx
+
+from .client import PoolClient
+from .config import env_ca_file, env_url, pool_root
+from .errors import PoolAuthError, PoolError, PoolRequestError
+from .transport import pool_transport
+
+#: How long a workload just made may be unknown to the router before it is taken not to exist:
+#: many times the router's default read of the pool's tables (2 s), and short enough that a name
+#: that is wrong fails fast.
+UNKNOWN_GRACE_S = 30.0
+#: How often an unknown workload is asked again during that grace.
+UNKNOWN_POLL_S = 1.0
+
+
+class WorkloadRefused(PoolError):
+    """The pool would not create, plan or end it — its words in `detail`."""
+
+    def __init__(self, detail: str):
+        self.detail = detail
+        super().__init__(detail)
+
+
+class Workload:
+    """One workload this program made: its name, a client bound to its key, and `end()`."""
+
+    def __init__(self, provisioner: "WorkloadProvisioner", name: str, key: str, answer: dict,
+                 client: PoolClient):
+        self._provisioner = provisioner
+        self.name = name
+        self.key = key
+        self.answer = answer
+        self.client = client
+        self.ended = False
+
+    @property
+    def base_url(self) -> str:
+        return self._provisioner.base_url
+
+    @property
+    def models(self) -> list[str]:
+        """The models it serves: send any of them through `client` (D118)."""
+        return list(self.answer.get("models") or [self.answer.get("model")])
+
+    def state(self) -> dict:
+        return self._provisioner._get(f"/pool/provisioning/workloads/{self.name}")
+
+    def set_bursts(self, bursts: Mapping[str, Any], timeout_s: float = 120.0) -> dict:
+        """Change its spending policy while it runs (D165): `{"rented": {"after_min": 10,
+        "max_hosts": 2, "budget": {"per_day": 30}}}`, or `{}` for no bursts at all. The policy
+        sent replaces the one it had. A rented burst is paid from the workload's own `max_spend`,
+        which this does not raise; what it already spent today and this month still counts. A
+        program's workload has no hosted burst: hosted APIs are paid from the pool's own hosted
+        budget, which only the operator sets."""
+        answer = self._provisioner._ask({"bursts": dict(bursts)}, timeout_s,
+                                        path=f"/pool/provisioning/workloads/{self.name}/policy")
+        self.answer = {**self.answer, "policy": answer.get("policy")}
+        return answer.get("policy") or {}
+
+    def wait_until_serving(self, timeout_s: float = 1800.0, poll_s: float = 5.0) -> None:
+        """Until it is serving: a host of its own ready for every model it serves (D118).
+        Meanwhile a model may already be served on shared hosts, where the pool lets it borrow.
+
+        A workload just made is unknown to the router until its next read of the pool's tables
+        (every `pool.host_table_poll_s`, 2 s by default), so `404 no_such_workload` is waited
+        through for `UNKNOWN_GRACE_S` from the start of the wait, and no longer: one that is
+        still unknown then does not exist, and the 404 is raised."""
+        started = time.monotonic()
+        deadline = started + timeout_s
+        while True:
+            try:
+                seen = self.state()
+            except PoolRequestError as exc:
+                unknown = exc.status_code == 404 and exc.reason in (None, "no_such_workload")
+                now = time.monotonic()
+                if not unknown or now - started >= UNKNOWN_GRACE_S or now >= deadline:
+                    raise
+                time.sleep(min(poll_s, UNKNOWN_POLL_S))
+                continue
+            if seen.get("state") == "serving":
+                return
+            if seen.get("state") in ("ending", "ended"):
+                raise WorkloadRefused(f"workload {self.name} is {seen.get('state')}")
+            if time.monotonic() >= deadline:
+                raise PoolError(f"workload {self.name} was not serving within {timeout_s:g}s")
+            time.sleep(poll_s)
+
+    def end(self) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        try:
+            self._provisioner._post(f"/pool/provisioning/workloads/{self.name}/end", {})
+        finally:
+            self.client.close()
+
+    def __enter__(self) -> "Workload":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.end()
+
+
+class WorkloadProvisioner:
+    """Asks a pool for workloads with a provisioning key (`gpmp_…`), within its grant."""
+
+    def __init__(self, base_url: Optional[str] = None, provisioning_key: Optional[str] = None, *,
+                 verify: Any = None, timeout: float = 30.0, poll_s: float = 1.0):
+        self.base_url = pool_root(base_url or env_url())
+        self._key = provisioning_key or os.environ.get("GPM_PROVISIONING_KEY")
+        if not self._key:
+            raise PoolAuthError("a provisioning key is needed: pass it, or set GPM_PROVISIONING_KEY")
+        if verify is False:
+            raise ValueError("the pool's certificate is always checked: give the CA file that signed it "
+                             "(verify='/path/to/ca.pem' or GPM_CA_FILE), not verify=False")
+        # Unsaid, the CA file `GPM_CA_FILE` names, else the system's authorities.
+        self._verify = verify if verify is not None else (env_ca_file() or True)
+        if isinstance(self._verify, (str, os.PathLike)):  # a CA file: a path as PoolClient takes it
+            self._verify = os.path.expanduser(os.fspath(self._verify))
+        self._poll_s = poll_s
+        # A CA file is turned into a context here: httpx no longer takes the path itself.
+        http_verify = ssl.create_default_context(cafile=self._verify) if isinstance(self._verify, str) else self._verify
+        # No retry transport: `_until` tries again itself, only where that cannot make a second workload.
+        self._http = httpx.Client(base_url=self.base_url, headers={"Authorization": f"Bearer {self._key}"},
+                                  timeout=timeout, verify=http_verify)
+
+    # --- the calls ---
+
+    def _check(self, response: httpx.Response) -> dict:
+        if response.status_code == 401:
+            raise PoolAuthError("the provisioning key was refused")
+        if response.status_code >= 400:
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+            raise PoolRequestError(response.status_code, data.get("reason"), data.get("detail"))
+        return response.json()
+
+    def _get(self, path: str) -> dict:
+        return self._check(self._http.get(path))
+
+    def _post(self, path: str, body: dict) -> dict:
+        return self._check(self._http.post(path, json=body))
+
+    def _until(self, deadline: float, call: Any) -> dict:
+        """`call()` until it answers: a lost connection, or the key's previous request still
+        waiting, is tried again until `deadline`. Safe for a create: the pool takes the same key
+        hash as the same request, so a create whose answer was lost is never made twice."""
+        while True:
+            try:
+                return call()
+            except httpx.TransportError:
+                pass
+            except PoolRequestError as exc:
+                if exc.status_code != 429:
+                    raise
+            if time.monotonic() >= deadline:
+                raise PoolError(f"the pool could not be asked within the time allowed ({self.base_url})")
+            time.sleep(self._poll_s)
+
+    def _ask(self, body: dict, timeout_s: float, path: str = "/pool/provisioning/requests") -> dict:
+        deadline = time.monotonic() + timeout_s
+        request_id = self._until(deadline, lambda: self._post(path, body))["request_id"]
+        while True:
+            answered = self._until(deadline, lambda: self._get(f"/pool/provisioning/requests/{request_id}"))
+            if answered["state"] == "refused":
+                raise WorkloadRefused((answered.get("answer") or {}).get("detail") or "refused")
+            if answered["state"] == "done":
+                return answered["answer"]
+            if time.monotonic() >= deadline:
+                # A create answered after this is still bounded: unused, it is ended at its idle cutoff.
+                raise PoolError(f"the pool did not answer request {request_id} within {timeout_s:g}s")
+            time.sleep(self._poll_s)
+
+    @staticmethod
+    def _body(model: Optional[str], latency_s: Optional[float], parallel: Optional[int], hours: float,
+              max_spend: Optional[float], machines: str, idle_end_minutes: Optional[float],
+              models: Optional[Mapping[str, Mapping[str, Any]]] = None,
+              bursts: Optional[Mapping[str, Any]] = None,
+              profile: Optional[str] = None, max_run_s: Optional[Union[float, str]] = None) -> dict:
+        """One model — `model`, `latency_s`, `parallel`, and optionally `max_run_s` — or several, each
+        with its own target: `models={"chat": {"latency_s": 20, "parallel": 16, "max_run_s": 120},
+        "embed": {...}}` (D118). `max_run_s` is the longest one run of the model may take before the pool
+        stops it and answers `504 run_limit_exceeded` (D314): seconds, or "unlimited"; unset, none."""
+        if (model is None) == (models is None):
+            raise ValueError("name one model, or several with models= — not both, not neither")
+        if models is not None and max_run_s is not None:
+            raise ValueError("with models=, give each model its own max_run_s inside models")
+
+        def target(name: str, latency: Any, answers: Any, longest: Any) -> dict[str, Any]:
+            if answers is None or latency is None:
+                raise ValueError(f"{name!r} needs parallel and latency_s")
+            entry: dict[str, Any] = {"model": name, "parallel": answers}
+            if latency is not None:
+                entry["latency_s"] = latency
+            if longest is not None:
+                entry["max_run_s"] = longest  # checked by the pool, which says what it takes
+            return entry
+
+        if models is not None:
+            listed = []
+            for name, wanted in models.items():
+                if not isinstance(wanted, Mapping):
+                    raise ValueError(f"models[{name!r}] is {{latency_s, parallel, max_run_s}}")
+                listed.append(target(name, wanted.get("latency_s"), wanted.get("parallel"), wanted.get("max_run_s")))
+            body: dict[str, Any] = {"models": listed}
+        else:
+            body = target(model, latency_s, parallel, max_run_s)
+        body.update({"hours": hours, "machines": machines})
+        if max_spend is not None:
+            body["max_spend"] = max_spend
+        if idle_end_minutes is not None:
+            body["idle_end_minutes"] = idle_end_minutes
+        if bursts is not None:
+            body["bursts"] = dict(bursts)
+        if profile is not None:
+            body["profile"] = profile
+        return body
+
+    def plan_workload(self, model: Optional[str] = None, *, latency_s: Optional[float] = None,
+                      parallel: Optional[int] = None, hours: float, max_spend: Optional[float] = None,
+                      models: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                      machines: str = "roi", bursts: Optional[Mapping[str, Any]] = None,
+                      profile: Optional[str] = None,
+                      max_run_s: Optional[Union[float, str]] = None, timeout_s: float = 120.0) -> dict:
+        """What creating it would do — its start, its first host, its price. Spends nothing."""
+        body = {"kind": "plan", **self._body(model, latency_s, parallel, hours, max_spend, machines, None,
+                                             models, bursts, profile, max_run_s)}
+        return self._ask(body, timeout_s)["plan"]
+
+    def workload(self, model: Optional[str] = None, *, latency_s: Optional[float] = None,
+                 parallel: Optional[int] = None, hours: float, max_spend: Optional[float] = None,
+                 models: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                 machines: str = "roi", idle_end_minutes: Optional[float] = None,
+                 bursts: Optional[Mapping[str, Any]] = None,
+                 profile: Optional[str] = None, max_run_s: Optional[Union[float, str]] = None,
+                 wait_until: str = "created", timeout_s: float = 1800.0) -> Workload:
+        """Create a workload and hand back a `Workload` bound to it — a context manager that ends
+        it on leaving. One model, or several with `models=` — each with its own latency target and
+        answers at once, each on hosts of its own: a machine holds one model (D118). `wait_until` is
+        "created" (return at once; it may be served on shared hosts while its own come up) or
+        "serving" (wait until every model has hosts of its own).
+
+        `bursts={"rented": {"after_min": 10, "max_hosts": 2, "budget": {"per_day": 30}}}` rents up to that many hosts beyond the ones `parallel` sizes, once its
+        load has stayed above them for `after_min` minutes, paid from `max_spend` — which must
+        hold it — within that budget; they are given up first when the load falls (D165). A
+        program's workload never reaches a hosted API: those are paid from the pool's own hosted
+        budget, which only the operator sets.
+
+        `profile=` names one of the pool's model profiles: its hosts are bought as that profile,
+        fetching its builds and running its engine — how a model the pool's default engine has no
+        build of is rented. A profile holds one model, so a workload naming one serves that model;
+        without one, each model takes the build of the pool's default rented engine.
+
+        `max_run_s=` (one model; with `models=`, each model's own) is the longest one run of the
+        model may take on its engine, from when the pool sends it there until its answer has all
+        come back: past it the pool stops the model and answers `504 run_limit_exceeded`, or cuts a
+        stream already begun (D314). Seconds, or "unlimited"; unset, no limit."""
+        if wait_until not in ("created", "serving"):
+            raise ValueError("wait_until is 'created' or 'serving'")
+        key = "gpmw_" + secrets.token_hex(32)
+        body = {"kind": "create", "key_hash": hashlib.sha256(key.encode()).hexdigest(),
+                **self._body(model, latency_s, parallel, hours, max_spend, machines, idle_end_minutes,
+                             models, bursts, profile, max_run_s)}
+        answer = self._ask(body, timeout_s)
+        name = answer["workload"]
+        verify: Any = ssl.create_default_context(cafile=self._verify) if isinstance(self._verify, str) else self._verify
+        client = PoolClient(self.base_url, api_key=key,
+                            transport=pool_transport(transport=httpx.HTTPTransport(verify=verify)))
+        workload = Workload(self, name, key, answer, client)
+        if wait_until == "serving":
+            try:
+                workload.wait_until_serving(timeout_s=timeout_s)
+            except BaseException:
+                workload.end()
+                raise
+        return workload
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> "WorkloadProvisioner":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()

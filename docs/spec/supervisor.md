@@ -1,0 +1,978 @@
+# Specification — The Supervisor: Processes, Leases, Money, Rented Hosts
+
+> Reasons for each rule are in [../decisions.md](../decisions.md) (D7, D14, D18–D21, D24).
+> Items marked *post-v1* are specified here so the shape is known but are not built; what is
+> outside the core is in [../roadmap.md](../roadmap.md).
+
+## 1. Process layout
+
+The pool is **two processes**, because its halves have opposite needs.
+
+| | Router | Supervisor |
+|---|---|---|
+| Job | In the path of every request | Rents, bids, tunnels, probes, recovers, tears down |
+| Must | Never stall — its latency is the app's latency | Do slow, blocking, failure-prone work |
+| Serves | The app-facing engine endpoint | The control API and the console |
+| If it dies | Apps get transport errors; the SDK retries | **Routing continues** on the last published host table; local and fixed hosts are unaffected; rented hosts serve until they actually fail |
+
+They share one **SQLite database (WAL mode)** and never call each other. The supervisor publishes
+the host table, leases and decisions; the router reads the table and writes the request log and
+per-host counters, which is how the supervisor learns about idleness and corrupt output. One
+command starts both; each can be restarted alone. Exactly one supervisor runs per pool, enforced
+by a lock. Its heartbeat is refreshed at the top of every loop — so a pass that fails cannot let
+the lock go stale under a live supervisor — and a supervisor that finds the lock is no longer
+its own stops rather than act beside the one that took it (D78). Configuration stays a human-editable file; state is the database. Key files, any
+configuration that references secrets, and the database are created owner-readable only, and
+the pool refuses to start if they are group- or world-readable.
+
+**On Windows** (D163) the same two processes run, under an embeddable Python as under `pythonw`.
+The router starts the supervisor, and the supervisor the forwarder, with the interpreter and import
+path it runs with itself, so a Python whose path was set as it ran — packages installed with `pip
+--target`, which `PYTHONPATH` cannot reach there — starts a child that can import the pool. With no
+console to share, the supervisor writes to `gpm-supervisor.log` beside the database, and its last
+lines are said with its exit. Whether a process is alive is asked of Windows itself, and its
+command line read from Windows' record of it; the supervisor takes no signal handlers there, the
+router ending it outright. The key files and credentials must lie under the user's profile, where
+Windows keeps them the user's alone, since their permission bits mean nothing there.
+
+**A host whose agent fails** (D163) says why for as long as it fails: its `last_error` is the
+agent's own reason, with how often it has tried and when it tries next, until the host is ready,
+when it is cleared — the same in `GET /pool/status`. A model's own failure is said on that model
+(D277), in the status's `models_not_ready`, never as the
+host's `last_error`. The decision log says the failure once when it
+begins or what it says changes, again at its 5th, 10th, 20th, 30th and 50th attempt and every 25th
+after (`agent_model_still_failing`), and once when it works again (`agent_model_recovered`). A
+build the machine's memory cannot take now (`does_not_fit`, with its numbers) begins as `agent_model_does_not_fit` rather than `agent_model_failed`. The pool asks the
+agent on every pass; the agent's own backoff decides when an attempt is made.
+
+**A supervisor that stops** on its own is started again by the router that started it (`gpm
+serve`): after 5 seconds, then twice as long after each stop in a row, up to 5 minutes, and back to
+5 seconds once one has run 10 minutes; each stop is logged with its exit code and, without a
+console, its last words (D163). `GET /pool/status` says whether a supervisor is there — from the
+heartbeat it writes to its lock — however it was started. **It stops with that router**: on a stop
+signal the router stops it before exiting (it is not left running, holding the pool's lock), and a
+router that is killed outright, running no shutdown of its own, is noticed by its supervisor within
+seconds (`--exit-with`, the router's process id), which then stops itself. A supervisor started on
+its own (`gpm supervise`) has no such tie.
+
+### 1.1 What is running is a release, not a tree (D79)
+
+A pool that spends money runs a **tagged release**: `deploy/gpm-deploy <tag>` builds one from
+`git archive` of that tag into its own directory with its own virtual environment, installed
+non-editable, and `current` is a symlink swapped in one step once the build has proved it can
+name its own tag and pack its agent. Rolling back is activating the previous tag, which is
+still on disk. The packed agent a rented host receives comes from that same install, so the
+agent on a host always matches the release that put it there.
+
+`gpm --version` says which release this is — or says plainly that it is a development tree,
+where every edit changes the running pool. Three separate live failures came from that state
+and none of them announced itself.
+
+### 1.1 Stopping is explicit — exiting destroys nothing
+
+| What happened | Command | Rented hosts |
+|---|---|---|
+| Operator is finished | `gpm stop --release` | Drained, destroyed, verified |
+| Restart for a configuration or code change | `gpm restart` / `gpm stop` | **Kept**, re-adopted on start |
+| Crash, power loss, machine asleep | — nothing runs | The on-host dead-man timer (§7), then lease expiry, then the orphan sweep at next start |
+
+There is no release-on-exit. It cannot be made reliable — a crash runs no exit code — and when
+it does run it is usually wrong.
+
+### 1.1 The forwarder: SSH forwards that outlive the supervisor (D110)
+
+With `forwarder.enabled`, a third process — **`gpm forwarder`** — keeps the pool's SSH forwards,
+so a supervisor restart cuts nothing in flight. It never talks to the supervisor: the supervisor
+writes each forward it wants to the `forwards` table (the forward's fields and a local port fixed
+for the host's life) and removes the row when the host is released; the forwarder runs one
+`ssh -N -L` per row, restarts a dropped one with a back-off, closes one whose row is gone, and
+writes back how each is doing. A supervisor that is only shutting down leaves its rows, and the
+next finds each forward still up on the same port — the port the router has been dialling all
+along. An adopted host whose forward survived keeps `ready`, and the pass's probe re-checks it as
+it re-checks every host every pass (§1.2, D50).
+
+| `forwarder.on_restart` | A restart of the forwarder itself |
+|---|---|
+| `reattach` (default) | Each `ssh` runs in a session of its own and outlives the forwarder; the next takes back each one that is still exactly the recorded process — its pid, its command line, its port answering — so nothing is cut |
+| `close` | The forwards end with the forwarder and the next opens them afresh; one left by a `reattach` run is ended, not taken back |
+
+With `forwarder.start_automatically` (default), the supervisor starts the forwarder, detached,
+whenever none is running. A deploy restarts the supervisor and the router; the forwarder only
+when its own code changed. What no mode can save is an answer in flight when an `ssh` itself dies
+— a dropped link, a host rebooting; that is buffered delivery's case (D62).
+
+### 1.2 Source of truth
+
+**The provider is the source of truth for what exists; the database is the source of truth for
+what was intended.** On start the supervisor lists the provider's instances carrying this
+pool's label first, then adopts those it intended and sweeps those it did not. A crash can
+never leave a billing host that nothing knows about.
+
+**An unanswered question is not the answer "nothing" (D61).** If the provider cannot be asked at
+start-up, every rented host's record is kept exactly as found; adoption is retried on each pass,
+and until it succeeds nothing is swept, rented or pruned. If rented capacity is configured and
+the provider refuses the credential, or the process has none, the supervisor does not start: it
+could neither adopt its hosts nor verify a destroy, and says what to set instead.
+
+## 2. Leases — the only thing that can spend
+
+```
+gpm lease open --workers 12 --max-hours 8 --max-spend 5.00 --allow-rent
+                # optional, tighten only:  --max-all-in-hourly 0.40
+```
+
+A lease is the unit of demand and of spending authority: wanted workers, a time limit, a dollar
+limit. A lease belongs to a workload ([workloads.md](workloads.md), D115): one opened this way
+belongs to the shared workload; `gpm workload create` opens one bound to the workload it makes. The models are the pool's own set. `--allow-rent` is what permits money to be spent;
+without it the lease is served by local and fixed hosts only. **A lease that can rent must carry
+a dollar cap.** Inside an open lease the supervisor may bid, recover and replace unattended;
+with no lease, or a lease exhausted, rented hosts are drained and released. A lease may tighten
+the pool's configured limits, never loosen them. An abandoned lease expires by its time limit.
+
+**A rented host is watched while it comes up** (D54). `teardown.max_starting_minutes`: its
+engine has never answered — stuck scheduling or starting — so it is ended early rather than
+billed for the whole preparing window. `teardown.min_pull_mbps` over `slow_pull_grace_s`: its
+download is far below what the offer advertised — over the engine's API or through the host's agent
+alike (D208). `teardown.max_pull_retrying_minutes` (D209): its provider reports the image download
+retrying with no layer finishing (Docker's `Retrying in N seconds`, as Vast relays it), so it is
+given up with the provider's words (`image_pull_stuck`) rather than left to the start limit. Only the provider's status is read so: a machine's own boot output is never acted on (D78). Each rental's download speed is measured and recorded once (`download_measured`), and
+read back as the machine's history. Either way, and on a download that fails for
+good, the **machine** is skipped for `avoid_failed_machine_minutes`, or the best-ranked offer —
+the machine that just failed — is simply rented again.
+
+**An open lease can be changed while it runs** (D49): tightened freely, or **raised** — more
+hours for a host worth keeping, more dollars to pay for them, more workers — with the raise
+confirmed by typing the new value again, as loosening is everywhere else. Extending the hours
+also pushes out the hold on a host prepared under that lease, so the lease cannot outlive the
+host it was extended for. A lease still cannot loosen a pool-level ceiling, and a closed lease
+is never reopened: open a new one.
+
+## 3. Control loop
+
+Every pass (default 15 s):
+
+1. **Observe** — list provider instances; probe every host (health, models resident); read
+   provider status so "outbid" is told apart from "connection dropped"; read provider-reported
+   charges.
+2. **Update host states** ([hosts-routing-capacity.md](hosts-routing-capacity.md) §1.4).
+3. **Compare** lease demand with ready and pending capacity.
+4. **Act**, in strict order: release what should not exist → recover what is broken → acquire
+   what is missing. Acquisition is refused when any cap would be crossed.
+5. **Record** every decision as an event **with the numbers that produced it**.
+
+`gpm plan` prints what the supervisor would do and spends nothing.
+
+### 3.1 Upgrading an engine the agent installed (S9, D153)
+
+For a configured host whose agent installs its engine (`engine.install.allowed` in its facts), the
+pass sends the host's `engine_version` — `latest` unless pinned — with each agent call, and the
+agent stages a newer version while the host serves; each version staged, and each error the agent
+reports, is an event once. The target is the staged version on `latest`; with a pinned version it
+is that version alone, once the agent has it on disk (staged or kept as the previous one) — a pin
+both holds a host back and brings it back, and *Roll back* is refused on a pinned host.
+
+When there is a target, the pass waits for the host to have nothing in flight and to have started
+no request for `pool.engine_upgrade_idle_s` (600 s) — counted from the supervisor's start when the
+router has seen none — or for an operator's *Upgrade now*; then it takes the host out of routing
+(`preparing`: *upgrading Ollama 0.40.11 → 0.40.12*), waits for its requests in flight to end, up to
+`pool.engine_upgrade_drain_s` (300 s; after that it puts the host back and tries at the next quiet
+moment), and asks the agent to switch — a switch the agent carries out in the background, so the
+pass never waits on it. The switch is waited on for as long as the agent says one switch of its
+engine may take (`switch_bound_s` in `engine.install`) and a minute more — at least five minutes,
+at most four hours, and five minutes where the agent does not say: a vLLM loads for many minutes,
+an Ollama for seconds. Within `pool.engine_upgrade_check_s` (600 s) the engine must answer and the
+host hold what it held before of its own model set — its resident set when pinned, the models on
+its disk when on demand; a model loaded by hand is not counted. Otherwise the version is recorded
+as one this host does not take again (a newer release is tried as usual), and the host stays out of
+routing while the pass asks the agent for the previous version, again on each pass, until it runs —
+or, after the same wait as a switch, says it could not be brought back.
+
+One host upgrades at a time, except where an operator asked. A host that leaves the pool, is taken
+out of service or loses its agent drops what was in progress for it; one whose agent stops
+answering about its versions ends a drain at once and any later step once its window passes, so a
+host that serves is never kept out of routing for good. An operator's ask while one is pending or
+an upgrade is running is refused. What is in progress is held in the supervisor's memory: a restart
+mid-upgrade leaves the version that runs unchecked, and the host is then judged as any other —
+ready when it holds its model — with *Roll back* from the console. Every step is an event:
+staged, draining, switching, switched, upgraded, rolling back, rolled back, put off, abandoned.
+What the pass holds of a host's versions — refused, staged, asked for, in progress — is of one
+engine: when the agent reports another (an `auto` host whose agent chose again, D161), it is
+forgotten, and an upgrade in progress is given up and said so. A host whose engine the pool cannot
+say — `auto` with no choice, or a choice that differs from the engine configured — is left out of
+the pass, and its agent is told no version.
+
+### 3.2 Engines on configured hosts: starting once on disk, and `auto` (S10, D160, D161)
+
+**Starting an engine its owner installed** (D160). For a configured host whose agent has a restart
+command — a vLLM its owner installed, started by the owner's script running `gpm-agent vllm-start`
+— the pass asks the agent to restart the engine once every model the host holds is on disk and
+waiting for a start (`awaiting_restart` in its facts), the host is in service and was not found
+serving its set by this pass's probe, and nothing is in flight on it: once per set on disk. The
+pool's settings go with the request only where the owner set an `engine_env_file`
+(`allows.engine_settings`); otherwise it is a plain restart. A start refused, or whose command
+exited other than 0, is an event in the agent's words and asked again after the retry interval (120
+s), as for a host it rents (§8, D97); one whose outcome is not known — the engine not answering
+yet, another restart under way there (`409 restart_in_progress`), or no answer within the pool's
+wait — is asked again only after 30 minutes, and only if the models still wait. The pool's start
+and an operator's restart take turns on a host; an operator's runs in the background, answered at
+once, its outcome an event (D162). A host whose agent runs the engine itself (D150, D159) is never
+asked: its agent starts it.
+
+**An engine of `auto`** (D161). The host's engine is the one its agent chose and reports under
+`engine.choice`; until the agent has said, the host is `preparing` (*choosing its engine*) and
+holds nothing. The pass publishes the chosen engine in the host table (D93), so the router sends
+the host only that engine's paths and builds, and the Hosts screen shows the choice with its
+reasons. The choice is made when the agent starts, so one that changes — the agent started again on
+a machine with another card — has already been carried out by the agent: it stopped the engine it
+had started and started the other. The pool takes the new engine as it finds it, says so
+(`engine_chosen`), and holds that engine's builds; until they are on the machine the host is
+`preparing`. Nothing is held on an `auto` host before its agent has chosen: a set resolved without
+an engine is empty, and an agent told to hold nothing may remove what it has. An agent that answers
+with no choice was set up with an engine of its own: the host is `preparing`, saying which engine
+its agent runs and that `gpm-agent init --engine auto --install-engines` there, or naming the
+engine here, settles it; it holds nothing and is not upgraded. A host that names an engine whose
+agent chose another (it is set to `auto` on the machine) is kept `preparing` and holds nothing
+until the two agree (`engine_mismatch`). The choice is kept while the agent is silent — the Hosts
+screen says it is the last one said — and through changes of configuration. So is each platform an
+agent found, through answers that name none or another, until an answer says that platform's driver
+is gone; and a host whose agent says it cannot read the NVIDIA
+or AMD cards it has read on that machine before, with no platform known otherwise, is sent no set until it can
+(`set_held_for_cards`, which says whose; host-agent spec §3, D289, D302): an answer of "none" during a driver fault would
+otherwise narrow its set, and its agent delete the builds that need the cards.
+
+### 3.3 A host out of service gives its memory back (D306)
+
+A configured host taken out of service (`disabled`) stops receiving requests at once, as ever; its
+agent is still asked every pass. **When.** The router writes its count of each host's requests after
+every look at the host table, with the time. The pass tells the agent only once a count written at
+least two of the router's looks (`2 × pool.host_table_poll_s`) after the table first said the host
+out of service shows no request on it — then the router has read the table and nothing is left on
+the host. Until then the host is told nothing, and its status says what it waits for. **What.** The
+same whole set it holds in service, said `out_of_service` (host-agent §7): the agent unloads every
+model the pool put there and keeps each on disk, deletes nothing, fetches nothing, and keeps its
+engine from loading one — after its own restart too — until a set comes without the word. Never a
+smaller set: an agent deletes what it fetched once a set leaves it out (D289). Nothing else is asked
+of the host meanwhile: no engine version, no restart. An agent older than the word —
+its facts do not say `out_of_service` — would take such a set for one in service, so it is sent
+nothing while its host is out, as before the word, and said `kept`.
+
+**Said.** Each host out of service has `memory_out_of_service` in `/pool/status` — `given_back`
+(none of its models loaded, once a give-back has run; its engine's server stopped, where it was),
+`giving_back`, `waiting`
+(the router, or the requests on it), `unknown` (its agent does not answer: told once it does, with
+how to bring an agent back, which the pool cannot — `gpm-agent serve`, `gpm-agent startup add`,
+D154), `kept` (no agent, `manage_models: false`, an agent older than this, a set held back for its
+engine or its cards, or every model still loaded one its agent cannot unload — the machine owner's
+own pin, a vLLM its owner runs — each with why) — and plain words for it, under the host's state on
+the Hosts screen. An event, `out_of_service_memory`, says each time it comes to be given back
+or kept — not while it is being given back, so an agent that restarts while out, or stops
+answering for a while, and gives it back again is not said again; never once per pass. With the router's counts older than its looks would make them, the wait says the
+router may not be running. **Returned**, the pass sends the set as before; the agent loads its
+pinned models again and starts its engine at once, whatever stopped it — beside a download from
+before, never behind it. A host returned whose agent has not taken its set — not sent it (its
+engine unsettled, its cards unread, `manage_models` switched off) or refusing it — says
+`left_out`, with why: its agent keeps its models unloaded and its engine stopped until it takes it.
+An agent whose state file cannot be written (a full disk) takes the change all the same; the
+status says so in words (`agent.state_not_written`, and in its memory's words while out):
+restarted before the file is written, it reads the word before, until the pool's next set. The agent says so at every look (`out_of_service` in its facts), so a
+supervisor restarted meanwhile says it too. The plan of removing a host out of service, or its agent, or switching `manage_models` off
+while it is out, says the same: its agent will not be told it is back.
+
+## 4. Cost controls
+
+Ordered by value — idle time, not the hourly rate, dominates cost.
+
+| Control | Rule |
+|---|---|
+| Idle release | A rented host with nothing routed for `idle_minutes` (default **2**, D58) is idle: it runs on, and only measured load brings capacity back (D64); still unused at `destroy_idle_minutes` it is destroyed. With no lease open it is drained and destroyed |
+| Lease expiry | Time or dollar limit reached → drain → destroy. The budget is a hard stop |
+| **Spend is reconciled, not just estimated** | The pool's own figure (bid × time) misses storage, per-gigabyte download charges and provider rounding. Each pass the supervisor also reads **provider-reported charges** and records both. Each host counts at **whichever of its two figures is higher**, and a cap holds back a margin of it, so a lease stops *before* its limit (next row). A gap above a threshold is logged and shown in the console. A provider that cannot report charges must declare so. A read that fails is taken as no figure and said once per connection and words — again only after a pass has read every one of that connection's hosts — as a `charges_unreadable` event in the provider's words (D318). **A charge read after a release** (D323): a provider's billing can lag a machine's use (RunPod's records do), so once a rented machine is released — destroyed and verified, found gone during a pass, or found gone at a restart's adoption — its provider is still asked for its charge, where its plug-in declares `reports_charges`: every 10 minutes (`CHARGES_AFTER_RELEASE_EVERY_S`), until a figure the plug-in says is whole (`Charges.final`) has been read, or for 48 hours after the release (`CHARGES_AFTER_RELEASE_S`), read a last time then — a machine past its window goes only once it was asked in that turn, so one whose connection's turn a failure cut short is asked the next. What is awaited is kept in the database (`charges_awaited`), so a restart reads on. A release also writes the pool's estimate to the moment the machine went; both are written after the release's own bookkeeping (its `released` event, its prepare lease closed) and never in its way — a failure to write either is logged, and the release stands. A connection's machines are asked in a row, each turn starting at the next one, and its first failure ends its turn: a plug-in that bills every instance in one list (RunPod's, Vast's) is called once per connection each time, however many machines it awaits, and one machine whose read always fails holds back the others for a turn, never for good. A figure read is the machine's `reported` figure on its lease, as a live one is — written where it changed, as the running totals it would have been read as while the machine ran: what it adds to the last figure read is spread over the hours the machine's estimate rose in, in proportion, each row at that hour's last estimate and the last row the figure itself, each with `read_at`, when it was read. So an hour's and a day's spend (the stats, a burst's daily budget) count it when the machine ran, and a machine that ran across midnight is counted once. The connection has then reported a charge (next row): margins are worked out live, so every lease open on it is held back at the narrow margin at once, as after a live read, and may rent within its cap. The lease's spend takes the figure as any figure, and a lease still open is held to its cap by the same pass; a figure read after a release never itself starts a rental, and never reopens a closed lease. A figure above the pool's estimate by more than `drift_alert` of it and by more than a cent (`LATE_DRIFT_FLOOR_USD`), and above what was counted for the machine, is a `spend_drift` event in figures (`after_release: true`) — once per machine and lease, and again only once it has risen a further such step since it was said (the event log says what was, so a restart does not repeat it); a figure past a cap is recorded as charged — a cap bounds what the pool starts, not what a provider already charged. A read that fails is said once per connection and words (`charges_unreadable`, `after_release: true`), apart from the live reads', and asked again next time; a window that ends with no figure ever read for the machine is a `charges_not_reported` event, its lease keeping the estimate. A connection no longer configured, or whose plug-in no longer reports charges, is not asked: its machines wait out their window |
+| **Each provider's own margin** (D318) | What is spent on a connection is held back at **its** margin: `cap_safety_margin` (default 10 %) once its plug-in declares `reports_charges` and it has actually reported a charge, else `margin_without_reported_charges` (default 25 %) — also while it is paused (D174), or for a record whose connection is no longer configured. Each may be set on the connection's entry (`rented.providers.<name>`, each at least 0 and below 1); unset, `rented.spend`'s. A connection has *reported* while its last figure is under 30 days old — one read since the supervisor started, or the spend ledger's newest `reported` row for it, by when it was read (a row naming no connection is the legacy one's): a restart keeps a margin earned, a rename while running keeps it too, and a provider whose reports stopped falls back to its wide margin 30 days after its last figure, whether or not the supervisor restarted. **A lease's cap** is reached once Σ over its connections of spend ÷ (1 − that connection's margin) is at `max_spend` — with one margin everywhere, spend at the cap less that margin. What it may still spend on a connection, in that provider's dollars, is (`max_spend` − that sum) × (1 − its margin): whether anything is left is the same answer everywhere; how much depends on where. A figure needed before a connection is chosen takes the widest margin among the connections searched. A burst's budget (D165) is held the same way. Opening a lease answers where it stops on each provider and why, in a sentence (`stops_at`, `stop_line`, [console-and-control-api.md](console-and-control-api.md) §4) |
+| Orphan sweep | Any provider instance carrying this pool's label that the database does not know → alert, destroy after a grace period. Covers instances that bill storage while never running |
+| Verified release | A release counts only once the provider's listing no longer shows the instance; retried with back-off |
+| Rate caps | Maximum rented hosts at once; maximum hourly burn; per-offer bid, all-in and download-price ceilings |
+| Driver floor | `offer_policy.min_driver_version`: a machine whose accelerator driver is below what the engine image needs is refused **before renting** (D81). Below it the engine finds the card unusable and serves from the CPU — at the accelerator's price, with every other filter passed. `offer_policy.min_cuda_version` says it as a CUDA version, judged by a reported driver or the CUDA an offer says it runs. **A machine that says no driver** (D339): an offer of NVIDIA's cards that reports no driver but says the CUDA it runs meets a driver floor — `min_driver_version`, or an image's `min_driver` — where that CUDA is at or above the floor's: the least CUDA major whose least driver is not below the floor (`cuda_for_driver`: 580 at 13.0, 550 at 13.0 too, never looser). The search for a machine of NVIDIA's cards asks for the least CUDA an image it may start from runs at (`placement_cuda_version`; none where the image needs no driver), so a provider that places machines by CUDA says in each offer the CUDA it would be placed at — not a hard filter: an offer that reports its driver is judged by it — and such a machine is created held to the CUDA its offer said (`InstanceSpec.min_cuda_version`), so it lands only where its image runs. **Each maker's driver by its own floor** (D309): `min_driver_version` is NVIDIA's numbering, judged on every offer but one of AMD's cards; `min_rocm_driver_version` is AMD's, judged on AMD's alone, in the same words with *on AMD's cards* added — a machine that does not say its driver is refused where its maker's floor is set. Unset by default: no provider seen reports an AMD machine's driver, so a floor the pool raised would rent none. Ollama's ROCm image needs AMD's ROCm v7 driver; vLLM's ROCm image's is not yet known (decisions, Unverified assumptions; D332) |
+| Replace only when it is cheaper | Re-bidding in place beats replacing whenever the download cost of a new host exceeds the price difference over the hours left (§6) |
+| Spend ledger | Append-only cost events per host and lease: each row a **running total** for its host, lease and source (`estimate`, `reported`), never an increment — a lease's spend is each host's newest figure, a burst's today and this month the rises of its totals dated since then, in the order written, as the stats' fold reads them — a total that went down was re-based and takes nothing back (D165, D323); each host's rows are read from the first dated in the period on, and the one before it (index `spend_period`), never its whole ledger. A provider's figure read after its machine was released is written as the running totals it would have been read as while the machine ran — spread over the hours its estimate rose in — with `read_at` when it was read (D323). What a machine has cost its lease, and from when, is kept through a restart |
+
+### 4.1 Stats kept, and what is pruned (D194, D195)
+
+The supervisor — never the router — folds the request log and the spend ledger into two hourly
+tables, every `stats.rollup_interval_s` (60 s) in a thread beside the passes, on a database
+connection of its own, and again before every `GET /pool/stats`:
+
+- `stats_requests_hourly` — per UTC hour, workload, named app (D193), model, host, the host's kind
+  (`owned`, `rented`, `hosted`) and provider (a rented host's connection, a hosted API itself) and
+  kind: requests and how each ended, refusals for money, borrowed, tokens in and out, latency as a
+  count, sum, largest and a fixed-bucket histogram (24 edges from 25 ms to 10 min, and one above),
+  worker time, queue wait and hosted cost.
+- `stats_rented_hourly` — per UTC hour, host, lease and connection, with the lease's workload: what
+  the ledger's running totals rose by in that hour, estimate and reported apart. A total that went
+  down was re-based and takes nothing back. Readers count the higher of the two, as caps do. A
+  charge read after its machine's release lands in the hours the machine ran, in proportion to its
+  estimate (D323).
+
+Each table follows a watermark in `pool_meta` (the last row folded), moved in the same
+`BEGIN IMMEDIATE` transaction as the rows it made, after checking it is still the one read: a
+fold run twice, or by two callers, counts each row once; a row logged late lands in its own hour.
+
+**Pruning**, once an hour: what must stay is worked out once per prune by one grouped read per
+table, then candidates are read 2 000 at a time behind an id cursor and deleted by id, under a
+lock of the prune's own — folding and `GET /pool/stats` go on beside it:
+
+| Table | Pruned after | Never pruned |
+|---|---|---|
+| `request_log` | `stats.keep_requests_days` (30, at least 7) | a row not yet folded; a row with a hosted cost younger than 32 days — the UTC month of the pool's hosted budget is read from them; per build, the newest 20 000 answers a latency curve is made of (D156), and the newest 20 000 chat answers the machine record folds (D69) — the readers' own predicates and limit (`stats.MEASURED_ROWS`) |
+| `events` | `stats.keep_requests_days` | the machine record's kinds — `rented`, `prepared`, `eviction`, `released`, `host_gone` and the failures the history counts (D69), which sizing and burst spend read back; `replaced_for_value` and `machine_avoided`, from which a lease's replacements and avoid list are restored; any event of a lease still open |
+| `spend` | `stats.keep_requests_days` | per lease, host and source: the newest row, the newest before the start of today and of this month (UTC), the newest already folded, and each row whose next is dated across one of those starts or is lower, or that is lower than the one before (a figure read after a release is dated back, a total may be re-based: D323) — every figure lease and burst enforcement reads, which read the same after a prune |
+| the hourly tables | `stats.keep_rollups_days` (400) | — |
+
+`null` keeps a table for ever; `keep_rollups_days` is never shorter than `keep_requests_days`.
+
+### 4.3 How long a whole answer is waited for, learned (D321)
+
+Every 60 s (`whole_answer.LEARN_EVERY_S`), in a thread beside the passes and on a database
+connection of its own, the supervisor reads from the request log, for each build and host, its
+slowest recent whole answer: the `ok` rows the router marked `whole` (an answer the app asked for
+no stream, but a predict asking `progress`, D324), of the last 30 days and at most each pair's newest 200 (`RECENT_S`, `RECENT_RUNS`),
+timed from when the router sent the request to the engine until its answer had come back — the
+engine's own time, never the queue's. It publishes them in `whole_answer_runs` (build tag, host,
+slowest in ms, how many runs, when learned), rewriting the table only when what it read changed.
+The router reads that table when its revision moves, with the host table, and turns it into each
+request's read timeout (hosts-routing-capacity.md §5 rule 7): 3× the slowest, never under
+`pool.upstream_read_timeout_s`. The router never reads the request log for it, and the
+supervisor never tells the router anything but through the table. A pool whose request log keeps
+fewer days (`stats.keep_requests_days`, §4.1) learns from what it keeps. A failed read is
+logged and leaves the table as it was.
+
+## 5. Rented hosts — when to rent
+
+Everything in §5–§9 applies only to rented hosts, inside a lease that allows renting. Each
+behaviour is a named, swappable strategy ([plugin-interfaces.md](plugin-interfaces.md) §3).
+
+**Demand is the lease.** `overflow = wanted workers − ready eligible workers in higher tiers`.
+*(Scaling from observed queue depth is post-v1: a client that sizes itself from current capacity
+never builds a queue, so the signal is circular unless clients size from the lease instead.)* A
+model only a rented machine serves is the exception: what asks for it is a demand of its own,
+weighed first (§5.2).
+
+A host is rented when all of these hold:
+
+| Check | Default | Why |
+|---|---|---|
+| Overflow has persisted | 120 s | A short burst is not worth a multi-gigabyte model download |
+| The lease outlasts the start-up | ≥ 1 useful hour left after the estimated time to ready | A host ready as the run ends is pure cost |
+| Caps allow it | hosts, hourly burn, lease dollars ≥ start-up cost + one hour of burn | §4 |
+| Nothing is already on its way | no host `scheduling` or `preparing` — of the profile the next machine would be bought as, where machines are bought as several (D213) | **One at a time** — a bad market yields one failed bid, not five |
+
+**One at a time, per profile (D213).** Where the shared lease's machines are bought as several
+model profiles (hosts-routing-capacity.md §3.1), `scale.one_at_a_time` holds per profile: while a
+machine of a profile is on its way no second one of it is rented, but a machine of another profile
+may be, in the same pass — a machine of one profile never serves another's models, so waiting for
+it gains nothing. Each machine's profile is chosen in turn by §3.1's order, with the machines on
+their way counted, and a profile with one on its way passed over while another has none — unless
+requests wait only for profiles with a machine on its way: then the next is the profile waited
+for, and the pass waits for its machine rather than buy one nobody asks for. That choice is the
+next machine wherever one is shown or bought: the plan, the offers preview, an operator's named
+offer. The machines on their way count towards the lease: `overflow` then also subtracts the
+workers they will bring, so ready and coming together never pass its `workers`, and every check
+above and every cap is re-checked for each machine on its own. At most one machine of each profile
+is rented in a pass. A pool renting without profiles, or as one, is unchanged; so is dynamic
+allocation (§5.1), whose ramp decides how many at once.
+
+### 5.1 Dynamic allocation (D66)
+
+Opt-in: `rented.allocation: dynamic`. The lease stays the only spending authority and becomes
+the ceiling; the **demand** is measured — the load signal of §9 — instead of read from the lease.
+
+Hosts are added **gradually**. The first round adds one. If the load is still there once that
+round's hosts are ready or given up, and `ramp_backoff_s` has passed, the next round adds
+`ramp_factor` times as many — 1, 2, 4 … up to `max_round` — and the ramp resets when the load
+clears. Waiting for the previous round matters: a host takes minutes to become ready, and
+doubling before it has helped buys capacity the first round was about to supply. Every host in
+every round is chosen by the offer rules of §6 and re-checked against every cap on its own; a
+round that loses its bids does not grow the next. Shrinking is §9's pause-then-destroy.
+
+**The demand is measured, not declared**: `wanted = (busy workers + waiting requests) ÷
+target_utilisation`, clamped to the lease's `workers`. Waiting is counted from requests that
+queued or were refused for queuing; saturation is watched beside the queue, because a client
+that sizes itself to the capacity it can see never builds one. Load must *hold* for `window_s`
+before the first round — a burst shorter than a model download is pure cost.
+
+```yaml
+rented:
+  allocation: dynamic            # lease (default) | dynamic
+  dynamic:
+    target_utilisation: 0.75     # rent before saturation, not at it
+    window_s: 120                # how long load must hold before the first round
+    ramp_factor: 2               # each round asks for this many times the last
+    ramp_backoff_s: 300          # and waits this long after the last round landed
+    max_round: 8
+    min_hosts: 0                 # a warm floor, kept while a lease is open
+```
+
+Count: `ceil(overflow / workers of the chosen offer)`. Each host must hold the pool's whole
+model set.
+
+### 5.2 A model only a rented machine serves, asked for (D315)
+
+The overflow measures the pool, not a model: a pool whose own machines are idle has no overflow,
+and a request for a model none of them holds never queues, so neither §5 nor §5.1 would ever rent
+for it. The shared lease therefore has a **second demand, per model**, under both allocations and
+weighed before the overflow or the ramp.
+
+**Which models.** Those the shared lease rents for — its profiles' models, or `rented.models` (absent: any model of the set) —
+that no machine of the operator's in service holds (`models_only_rented`; a host out of service
+does not count, nor does a hosted API). Computed from the configuration alone, so the router and
+the supervisor read one list; none while the pool rents nothing. A workload's own models are
+rented by its own floor and ramp, unchanged.
+
+**What asks.** The router answers the shared workload's request for such a model that no ready
+machine serves `503 machine_starting` while a shared lease that may rent is open
+([app-contract.md](app-contract.md) §2) — only where every machine the lease could rent for the
+model would serve the request: its path's engine, its kind, what it carries, a schema or runtime
+class asked for — and logs it with that reason. Each pass the supervisor counts, per model, those
+refusals in the last minute; a model asked for
+that no ready rented machine of the shared workload serves is rented for. Nothing passes between
+the two processes but those rows.
+
+A machine is rented for such a model when all of these hold:
+
+| Check | Why |
+|---|---|
+| Something asks: a request refused `machine_starting` in the last 60 s | Only when asked: nothing is kept for a model nobody uses |
+| A lease that may rent is open, with the useful hours a new host needs | §2: nothing rents without a lease |
+| No machine holding the model is `scheduling` or `preparing` | **One at a time, per model** — the machine on its way is what was asked for |
+| The shared workload's rented machines, ready or on their way, bring fewer than the lease's `workers` | The lease bounds these machines; the operator's own workers are not counted, since they are why the overflow was zero |
+| Caps allow it | hosts, hourly burn, lease dollars after each provider's margin (§4), re-checked after the strategy; the offer search's own ceilings, platform (D303) and stop (D313) after that |
+
+There is **no persistence window**: the overflow's 120 s exists so that a burst the pool's
+machines will absorb buys no download, and none will. Models are weighed in turn, most asked first, each on its own: two models
+asked for at once each get a machine in one pass where the lease's workers allow. A pass that
+rents for a model weighs the lease's own demand on the next pass, with what it rented counted.
+
+**What the machine is bought as.** The first rented profile holding the model, in the operator's
+order, that a machine can be rented as — not one that has no platform to search for, or whose
+renting is stopped (which then rents nothing, and no other profile is bought in its
+place) — holding that profile's one model. Without profiles: the model alone.
+
+**Released when unused.** A machine alone serving such a model is never surplus to the overflow
+(said once, `teardown_declined`); it goes by §9's idle limits, and the model's next request rents
+one back — unless it is also the last rented machine serving a model the operator's machine holds,
+which keeps it as before (hosts-routing-capacity.md §3).
+
+**What is said.** The plan has a step per such model asked for: `acquire_for_model`, with the
+model, `requests_refused`, the `profile` and `models` (its one model) a machine would hold,
+`would_rent` and its `reasons`, and `refused_by_caps` or
+`renting_stopped` — asking no market. The `rented` event's numbers carry `for_model`. A refusal is
+a `rent_refused` event naming the model and what asked (`for_model`), written when its reason
+changes, its figures aside — not for a machine already on its way, nor with no lease, which the app was told.
+
+## 6. Rented hosts — bidding, holding
+
+### 6.1 Bidding pipeline
+
+1. **Hard filters** — memory, memory-bandwidth band, provider verification, reliability,
+   download speed, disk, excluded hardware, per-gigabyte download-price ceiling, all-in hourly
+   ceiling, the cards' maker (below, D303), "the model set fits at the pool's context length",
+   and the machine avoid list —
+   which always includes every machine the pool already rents: it is still listed, to be outbid,
+   and the tenant it would outbid is the pool (D59).
+   **Never relaxed unattended** — an empty result means stay paused. The filters are also asked
+   of the provider, as conditions they imply, so fewer offers are returned against its daily
+   quota (D123); the pool still applies every filter itself, every offer it rejects carries its
+   reason, and what the provider was asked is said beside the result — a market that merely
+   *looks* empty teaches an operator nothing. A search for a machine already held asks broadly.
+   A provider billed by the row returns only the best few by its own throughput per dollar —
+   Vast 25 per listing, `offers_per_listing` in its settings — and the same question asked of
+   the same connection within 30 seconds is answered from the last search for that accelerator
+   platform (D206; each platform searched keeps its own, D328). A rental tried on a
+   connection forgets its last answers there; winning back or restarting a machine already
+   held asks the market fresh.
+   A bid that loses puts its machine aside for `avoid_lost_bid_minutes` and ends the round (D124);
+   a create refused as gone that made an instance anyway (found under its label and destroyed)
+   puts its machine aside for `avoid_failed_machine_minutes`. Every machine put aside is read back
+   from the event log after a restart, until its time is up. A refusal is recorded with the
+   provider's own answer (`provider_response`), credential-named fields redacted, whichever
+   provider gave it.
+   A workload whose budget carries none of a round's offers is not searched for again until its
+   hosts or its lease change (D126).
+   A search that fails is said as such, never as an empty market (D44); one the provider refuses
+   as too frequent is not asked again for a minute — after every refusal, a minute (D119).
+   **A provider that sells none of the listings a search is for is not asked, and that is said
+   where the empty answer is** (D317). What it sells is read from what it declares — bid and spot
+   offers where its capabilities say `interruptible`, on demand always — never from its name; the
+   listings are `rented.mode`'s for what the pool rents by itself (both, under `cheaper`, the
+   default where the file names none — D320), or the search's own kinds (a
+   preview's, an operator's `kind`, a workload's `kind`). Which providers a search did not ask,
+   and why, travels with its answer, never in a field a search made meanwhile could overwrite.
+   The market view's line for it is
+   `asked: false`, its `why_not` *sells only on demand (fixed price); `rented.mode` is
+   `interruptible`, which searches bid and spot offers only — `on_demand` or `cheaper` would search
+   it* (for a search's own kinds: *…, and this search asks for bid and spot offers only
+   (`interruptible`)*), before a search as after one; its `filtered_by_provider` and
+   `provider_errors` are of the providers it asked only. The rental's refusal and the `no_offer`
+   event (`numbers.not_asked`) name it after what they say — *nothing was searched; X was not
+   asked: it sells only on demand …* where none was left to ask, else the usual words followed by
+   *; X was not asked: it …* (several for one reason: *X, Y were not asked: each …*); beside one
+   not asked, a provider that could not be asked is named in the refusal. So does every refusal
+   built on it (§5.2's `rent_refused`, an operator's `nothing_prepared`). The event is written
+   again, for each demand — its lease and what it rents for — only when what it says changes,
+   which providers were not asked and why included (D82); another demand searching other
+   listings is not news. The plan's acquire step carries `not_asked` and says it in
+   `refused_by_caps`; a workload's plan counts such providers without naming them, since
+   applications read it. `gpm config plan` and `gpm config validate` warn — never refuse — where
+   renting is set up, `limits.max_rented_hosts` is above 0 and no enabled provider, all of whose
+   capabilities are known, sells what `rented.mode` searches for: in `warnings`, of the file as it
+   would stand, and as a `rents_nothing` line among the plan's changes only where this change
+   causes it — *no enabled provider sells interruptible offers (X sells only on demand, at a
+   fixed price): with `rented.mode: interruptible` the shared lease rents nothing, nor does a
+   model asked for — set `on_demand` or `cheaper`; only a workload, or a host prepared, naming
+   its own kind rents there (D317)*.
+2. **Rank** by throughput proxy per run-dollar, **moved by what the machine has done for this
+   pool** (D69): a machine whose rentals rarely ended up serving scores worse, one that served
+   well scores better, and a machine nobody has tried is left alone — unknown and bad are
+   different things. The adjustment is deterministic, bounded and explained in one line beside
+   the offer. It changes the order only: it can never admit an offer the hard filters rejected,
+   nor reject one they accepted. Run-dollars = bid + storage + model
+   download amortised over the lease's expected hours. *(Post-v1: per-machine memory of evictions and failed starts; avoid list.)*
+3. **Price the bid** with a named strategy:
+
+   | Strategy | Bid | In v1 |
+   |---|---|---|
+   | `floor_plus_premium` | market floor + an absolute premium. A multiplier is wrong here: floors span an order of magnitude or more, so any fixed multiple is either free or wasteful | **yes — default** |
+   | `volatility_aware` | premium scaled by the observed swing of that machine's floor | post-v1 |
+   | `fraction_of_on_demand` | a fixed fraction of the same offer's on-demand price | post-v1 |
+
+   Every strategy is clamped by **two ceilings**: the search's `max_all_in_hourly` — the most a
+   host may cost per hour, all-in, so the bid stops at it less the storage the host is billed
+   beside the bid (D108) — and `on_demand_crossover` (default 0.8) × the on-demand price of an
+   equivalent offer. Past the second an interruptible host has the eviction risk without the
+   discount. The same all-in maximum filters the market, holds every re-bid after an eviction,
+   and times `max_rented_hosts` bounds the pool's hourly spend: one number, not a search limit
+   beside a separate bid limit that could disagree with it.
+
+   **What is searched for is what is rented (D108).** Each offer is priced for the disk the host
+   would be rented with — `min_disk_gb` of the search in force, which is also the least a machine
+   must offer and the disk the rental asks for — so the all-in compared is the all-in billed. The
+   models' size is not typed: it is read from the sizes of the builds the next host will fetch —
+   the catalog's `size_gb` where the file states it, otherwise what a host measured that very
+   build (its digest) to take on disk, otherwise its published size. A build nobody has measured
+   is named, not counted.
+
+   **The pool's own builds' sizes are looked up, and measured where they run (D207).** For every
+   build in the model set whose size the file does not state, the supervisor reads that build's
+   own page: one Ollama tags page per model, or one hub repository's file listing. Cached, read
+   again weekly (`hub_max_age_hours`), and after a failure not for six hours while the supervisor
+   runs; never for a hosted build, a name Ollama's library does not list, a file inside a hub
+   repository; off with `directory.look_up_sizes: false`.
+   The whole directory is still refreshed only when `refresh_hours` says. Each host agent reports
+   every build's digest and, where loaded, what its engine says it takes in memory. The pool
+   keeps one row per build and digest (`build_measurements`), with the most memory any host was
+   seen to take for it. Only the engine's own figure is kept (D288): `reported_bytes` where the agent
+   says which figure it counted (`size_from`), else `size_bytes` — never a Mac runner's physical
+   footprint, which leaves out the weights it maps from the file and a card must hold, nor a size on
+   disk the agent raised a figure to. Nor is an Ollama figure under half the build's size on disk,
+   which leaves the weights out — that build is sized by the estimate — and such a figure kept
+   before is dropped at the build's next report. A figure of half the files or more stays kept beside
+   a raised one. A
+   measured memory figure replaces the estimate for that model in the card memory below. Where the library shows another digest
+   for the tag (pushed again), the measurement is set aside until a host holds the new build.
+
+   **What the next host holds sets the least card and disk searched for (D111).** The pool
+   decides what the next machine is bought as — which model profile, holding which builds —
+   *before* it searches, and raises the search's `min_gpu_memory_gb` and `min_disk_gb` to what
+   those builds need where the operator's are lower; never lowers them. Card memory is per card
+   (each card runs a copy, D107): each model's weights plus a tenth, plus a 3 GiB cache reserve,
+   within 90% of the card — the rule the machine's own launcher refuses to start without. Disk is
+   the weights plus a tenth, plus 10 GB for the engine's image, logs and caches. The disk searched
+   for is still the disk rented, so the host is rented with the raised figure.
+
+   **The disk is placed on the volume each part of it lands on (D313)**, and each
+   holds, beyond what lands there, the free disk the machine's agent keeps on it and refuses to
+   fill (`min_free_disk_gb`, the agent's default, 10 GB — the pool sets no other on a machine it
+   rents). The models directory (`/opt/gpm/models`, the pod volume where its provider gives one, RunPod's),
+   for an engine whose builds land there (vLLM): the weights, a tenth over, and the headroom, never
+   below that floor. Beside it, the weights, for an engine that keeps its models in a store of its
+   own (Ollama's), with the floor. Each part is rounded up and the disk is their sum; the provider
+   is told the part outside the models directory (`InstanceSpec.outside_models_gb`, providers §11).
+   An offer whose disk cannot hold it — a fixed disk, as Vast's offers
+   are sold with, or a provider's most — is refused by the search in its usual words (*disk: 35GB
+   below the 41GB this pool rents a host with*), and nothing is rented.
+
+   **A machine's cards are the maker's its engine's image is built for (D301, D303, D328).** Every
+   engine a machine is rented for says the accelerator platforms its rented image runs on
+   (`accelerators` on its class: `cuda` for NVIDIA's cards, `rocm` for AMD's) — Ollama and vLLM
+   say `cuda` and `rocm` (D309, D332), every other engine rented today `cuda` alone, and one that
+   says none is taken to say `cuda`. Every search that leads to a rental names **one**
+   platform in `accelerators` (rejection reason `accelerator`), never left unset. **The platforms
+   a machine is searched for on** are those its builds run on — its engine's — in the engine's own
+   order, that the
+   operator's lists leave: `rented.capabilities` where it names a platform, the search in force's
+   `accelerators` (`offer_policy`, or the search profile in force) and, for the shared lease's
+   machine of a profile, the profile's own (`rented.profile_accelerators.<profile>`) — each
+   narrowing, never widening. **Where none of them names a platform, the first alone**; where any
+   does, every one left, searched in turn: the first, and **the next in the same pass only where
+   the search before found no offer that passes** and was answered — never where an offer
+   passed, so a pass that finds an NVIDIA machine spends one search, as before. A machine's
+   builds, disk, card and image are chosen for the platform each search is for, so builds and
+   search move together. For Ollama and vLLM: no list searches NVIDIA's cards alone; `[rocm]` (or
+   `rented.capabilities: [rocm]`) AMD's alone; `[cuda, rocm]` and `[rocm, cuda]` NVIDIA's, then
+   AMD's in a pass where none of NVIDIA's passes. The lists' own order is never read. A platform
+   is left out of a machine's search, with why, where a build the machine would hold requires
+   another, where the catalog has no build of a model it holds that a machine of the platform
+   can run, where the engine names that platform's image apart and the operator pinned an image (taken
+   for the engine's first) or a build needs something of the image (vLLM's speech, D146), or
+   where the engine runs one card a machine there (vLLM on AMD's cards, D332) and the
+   machine's copies are split across cards or the search asks for groups of cards. A provider that rents none of a platform is not asked
+   for it (providers §6), and where none of those searched rents the next platform, it is not
+   searched. Each platform's search keeps its own answer for D206's reuse, so a second platform
+   searched in every pass does not put the first's out of memory. A workload's machine is searched
+   for on the first alone — the one its plan priced it on. An offer an operator names is looked
+   for on the platform it is of: the pass ends where it is found among the offers of the platform
+   searched. An operator's list names one platform at least, and one that leaves a kind of machine
+   no platform its builds run on — the shared pool's engine or any profile's, a workload's
+   included (`rented.offer_policy`, every search profile, since any may be put in force, and each
+   profile's own list) — is refused at load, naming the list and the engine or the profile; two lists together leaving none is refused naming both, and lists that leave
+   a profile only platforms its builds' `requires` rule out are refused naming the lists and the
+   build. **A profile's own list
+   is how one profile's machines are put on AMD's cards beside another's on NVIDIA's**: a
+   pool-wide `[rocm]` is refused where another profile's engine runs on NVIDIA's alone, naming
+   that profile — and puts Ollama's and vLLM's profiles on AMD's cards together (D332).
+   **Which platforms were searched, and why** — where a machine could be of more
+   than one — is said by the market view (`platform`, `platforms`, `platforms_said`), the plan's
+   acquire step (`platforms`), the rental's refusal and the `no_offer` event (*searched for cuda
+   machines (3 seen, none passed), then for rocm machines, as no cuda offer passed (2 seen, none
+   passed)*, with `numbers.platforms`; the offers seen are counted once across the platforms, and
+   each platform's refusals are kept, `numbers.rejected_by_platform`), and the reasons and
+   `numbers.platforms` of the `rented` event of a machine rented after more than one search. So for every engine,
+   and whichever way the machine's image is chosen (a followed line, one pinned image, a list by
+   driver), an offer of another maker's card is refused by the list
+   applied — *accelerator: rocm, not cuda* — and so is one whose provider does not say who made
+   its cards (`Offer.accelerator`): *accelerator: this machine does not say who made its cards,
+   and cuda is required*. The same refusal, in the same words — by the one platform the machine
+   was searched for on, never another its engine also runs on — stands where the machine's image
+   is chosen, before any way of choosing one. It holds for the shared pool's machines, a profile's (by its
+   own engine), a workload's and its plan, a second machine, a replacement and an offer an
+   operator names. A resume and a re-bid build no search — they are for the machine a host is
+   on — and ask the market broadly, as before. The provider is asked for the platform too
+   (`OfferQuery.accelerators`, providers §6), and what it was asked is said (*cuda cards only*).
+   **Where no platform is left all the same** — a list the file's check never saw (one sent with
+   a preview request, `POST /pool/market/preview`; the renting screen's own form carries none),
+   or a build chosen for the machine that requires another, which no file that loads names —
+   nothing is searched for: the rental is refused before any market is asked, and the refusal,
+   the event log (`rent_refused`, once for each machine asked for until it changes), the plan's
+   acquire step (`no_platform`), a workload's plan and the renting screen say *no machine is
+   searched for: machines rented for X run on cuda, `offer_policy.accelerators` allows rocm — no
+   accelerator platform is left to search for, and nothing is rented until they agree* (for an
+   engine of two platforms it also says the one searched for: *run on cuda, rocm, one is searched
+   for on cuda, …*). A preview's list narrows the search in force and never moves it to the
+   engine's other platform behind the builds' back. A profile it holds for is passed over while
+   another can be rented. The plan's acquire step also says the
+   platform searched for (`accelerators`). An image's platform is its engine's first: an operator
+   who pins an image pins one for that maker, and a file that pins one while a kind of machine is
+   searched for first on a platform whose image the engine names apart (a profile's own list
+   included) is refused at load — a platform searched only after the first is left out of the
+   search instead; a machine of that platform
+   starts from the engine's own image for it — the release followed for that platform's machines,
+   proven and dropped by them alone (D316), or shipped, with the engine's tag for that platform (`ollama/ollama:0.40.15-rocm`), or in the engine's own repository for it
+   (`vllm/vllm-openai-rocm:v0.33.0`, D332; plugin-interfaces §2, "Choosing the build per machine"). A build that needs
+   something of its image (vLLM's speech) is refused at load where a kind of machine holding it
+   is searched for on such a platform first, and that platform is not searched for it after
+   another: only a pinned image can say it carries it. A platform per
+   pinned image is not built. **A machine of AMD's cards for Ollama runs a server per card as
+   NVIDIA's does** (D190, D329): the per-card choice (D191) counts the cards of the host's
+   platform from its agent's facts — an NVIDIA machine's or an AMD machine's own — and sizes the
+   set against the smallest; where AMD's cards are not all one product (their `device_id`s differ,
+   a processor's graphics among them, or one was not read), it says once in the log (`engine_one_server`) that
+   the host stays one server, as its agent would run it. **A machine of AMD's cards
+   for vLLM has one card** (D332): its launcher pins a copy to each card by
+   `CUDA_VISIBLE_DEVICES`, counted with `nvidia-smi` (D107) — Ollama's per-card pinning on AMD's
+   (D329) is not vLLM's — so the search for it is held to
+   `max_gpus` 1 (`cards`) whatever the operator allowed — the engine says so
+   (`single_card_platforms`) — and a profile split across cards (`split_across_cards`, D114), or a
+   search's `gpus_multiple_of` above 1, is refused at load where a kind of machine for vLLM — the
+   pool's, or a profile's — is searched for on `rocm` first, naming it and the list that put it
+   there; where `rocm` is searched only after NVIDIA's found nothing that passes (D328), such a
+   machine is not searched for on it, and the market view and the plan say why.
+
+   **A rented host's platform is its offer's (D303).** The platform its offer said its cards run
+   is fixed at the rent — kept with the host's record (`platform`, beside its engine), read back
+   when a restarted supervisor adopts it — and is what its builds are resolved against, with
+   `rented.capabilities`' own labels: the capabilities and variants published for the router
+   (hosts §4.2), the builds it must hold, the workers a capacity profile gives it by `capability`
+   (§2.1). A build that requires `cuda` is never resolved on a `rocm` machine, nor the reverse.
+   Before there is an offer — the builds a machine is searched and sized for, a workload's
+   build — the platform is the one searched for. **A host rented before its platform was
+   recorded keeps the builds it was rented with**: it stays resolved against
+   `rented.capabilities` exactly as typed — what its builds were chosen and its disk sized by —
+   until it is replaced, so an upgrade never sends a ready host back to pull another build. A
+   platform typed in `rented.capabilities`
+   makes no machine one: `cuda` or `rocm` there holds the search to it, `apple-silicon` is
+   refused when the file loads, and a list that holds an engine's machines to a platform they
+   never run on is refused at load once renting is set up — for every engine a machine may be
+   rented for: the shared pool's, `rented.engine`'s beside rented profiles, and a profile only
+   a workload rents as.
+
+   **A profile split across cards searches for whole groups of them (D114).** With
+   `rented.split_across_cards` giving the next host's profile N cards per copy, each card holds a
+   1/N share of every model's weights (plus the reserve), so the card-memory minimum is that; the
+   search's `gpus_multiple_of` is raised to N, the provider is asked for at least N cards (the one
+   filter put in the provider's query — D33's exception, D114), and a
+   machine whose cards are not a whole number of groups of N is rejected with the reason `cards`.
+   The disk still holds each model once. The host keeps its N, and every engine restart the pool
+   asks for carries it.
+4. **Place and confirm** — ask the provider to fail rather than keep a losing bid stopped; label the
+   instance `<pool>/<host_id>`; wait for running; if it sits stopped with nothing pending for
+   60 s the bid lost — destroy and verify. The floor moving between search and create is normal:
+   re-read the market and retry, up to three attempts.
+5. **When nothing works**, in fixed order: next-best offer → wait and search again →
+   *(post-v1: on-demand, only if the lease allows)* → answer requests `503 no_offer`, still
+   re-checking the market.
+
+### 6.2 On eviction
+
+**Try to outbid; let it go if that fails (D109).** An eviction is noticed as soon as the
+provider decides not to run the instance — outbid while its image is still loading included —
+not only once its container has stopped.
+
+| In order | What | When |
+|---|---|---|
+| 1 | **Re-bid in place** — same machine, disk and models kept: the machine's current floor plus the premium | whenever that bid fits the all-in maximum and the on-demand crossover. The floor is read from the market, or, where the machine is not listed because whoever outbid the pool holds it, asked of that machine (`offer_for_machine`) |
+| 2 | **Release** it | the bid cannot fit the ceilings, the machine's price cannot be read, or a re-bid has not brought the instance back once the grace below has run out (`rebid_lost`). The `eviction` event says what follows — a prepared host's lease closes with it and nothing is rented in its place; an overflow lease is left to rent a replacement if it needs one — and keeps every step of the re-bid's reasoning (D113) |
+| — | **Replace** | not an eviction response: a released host is a lease's missing capacity, and renting for it is the ordinary acquire path. A prepared host's lease closes with it. A host bought as a profile is replaced as that profile, on its engine (D211): its profile is held for its own lease's next search — after any model no host serves, which comes first, and before the choice by waiting requests — used up once a search for that lease's machine has asked a market — or answered from one asked a moment ago — whether or not it found an offer; not where none was asked (every connection waiting out a refusal, none reachable, no account able to pay); never by the rental of an offer the operator named; and dropped when the lease closes or after 30 minutes. The preview, the plan's sizing and the next machine's cards show the holds of the lease the shared pass rents under, without using them. The same holds for a host released after a lost re-bid or a re-bid past a ceiling, and for one given up for bad value |
+| — | **Wait it out**, instance stopped, storage only, time-boxed | post-v1 |
+
+A re-bid asks the provider to start the instance again, and the provider takes longer than a
+pass to do it. For a grace period after the re-bid (`REBID_GRACE_S`, 120 s) a stopped instance
+is that restart in flight, not a new eviction; the grace ends the moment the instance is seen
+running, and a stop that outlasts it means the re-bid did not win: the host is released (D106,
+D109). Without this the machine's floor —
+the pool's own bid, once it is the top bidder — plus the premium was bid again every pass.
+
+An `eviction`, a `rebid_lost`, and a `host_stopped` for a host rented on demand (which nobody
+outbids) each keep **what the provider said** about the instance (`provider_said`: its
+`reported` state, else its `detail` — plugin-interfaces.md), as one printable line of at most
+300 characters, and the supervisor's log too. The machine is destroyed straight after; that
+line is the only account of why it was lost.
+
+*(Also post-v1: sampling each rented machine's floor every pass, proactive re-bid before being
+outbid, re-bidding downward once it is verified the provider charges the bid rather than a
+clearing price, and a thrash guard per machine and per hardware class.)*
+
+## 7. Dead-man timer
+
+If the supervisor crashes, or its machine sleeps or loses its network, lease limits stop being
+enforced while a rented instance keeps billing. So **every rented host carries its own dead-man
+timer**, installed by the start-up script and independent of anything off-host.
+
+- **Condition:** no supervisor heartbeat **and** no inference request for `deadman_minutes`
+  (default 20). Both: because the router is a separate process, a host still serving requests
+  while the supervisor restarts is doing useful work and is left alone.
+- **Heartbeat:** the supervisor refreshes a timestamp on the host each pass over the connection
+  it already holds; a small on-host loop compares it, and the engine's last-request time, with
+  the clock.
+- **Action:** `destroy` by default — with nobody watching, a stopped instance bills storage
+  indefinitely, and re-downloading models costs far less than an unattended month. `stop` is
+  available.
+- **Credential:** the provider's **instance-scoped** credential — one that can only act on that
+  instance. **The account credential is never placed on a rented machine.** This is a declared
+  provider capability (`self_terminate`); on a provider without it the pool refuses leases
+  longer than a short maximum.
+
+Lease expiry and the orphan sweep at next start are the second and third lines of defence.
+
+
+**The call, not a command (D71).** The provider returns the *request* its instance makes to end
+itself — method, URL, headers, body — and the start-up script writes it to a file as JSON and
+reads it back when it fires: nothing about a provider's URL or header can become shell on a
+machine the pool does not trust. The script resolves an HTTP client **at arm time**, while the
+pool is still watching: `curl`, else `wget`, else `python3`, else one quiet package install.
+Where a machine has none, it records that it has none and the timer falls back to **stopping the
+container** — the accelerator stops billing, the instance shows as stopped, and a live pool
+destroys it on its next pass. The first engine image carries no HTTP client at all, so a timer
+that named one would have armed, looked healthy, and failed only after the pool had died.
+
+**The way in is put back, not merely put there (D76).** The start-up script writes the pool's
+public key to the host's `authorized_keys`, and then goes on re-asserting it every ten seconds
+for the first ten minutes, from a small background script beside the timer's own state. A
+provider's boot runs after the start-up script and may rewrite that file or move the directory
+containing it; a host this happens to refuses the pool for its whole life, and the pool can
+neither probe it, install an agent, nor end it early — it bills until the giving-up window
+closes. Writing the key once is a guess about boot ordering on somebody else's image; putting
+it back for as long as the machine is still settling is not. The loop ends on its own, so a
+long-lived host carries nothing extra.
+## 8. Preparing a rented host on request
+
+Overflow-driven renting answers "demand exceeded what I have". **Prepare a host** answers "get
+one ready before I start" and "keep one warm between runs". Available from the console, the
+control API and the CLI (`gpm host prepare`).
+
+**It is its own small lease**: it cannot start without a price ceiling, a total dollar cap and a
+time limit, and its confirmation states the worst case. It borrows no authority from any other
+open lease.
+
+**Inputs:** provider; models (the pool's full set by default, resolved to the right variants
+for that provider's hardware); context length; offer policy (pre-filled, editable for this
+preparation); offer selection — *best by policy* or *picked from the live market list*; caps.
+
+**Shown before anything is spent:** download size × that host's price per gigabyte; time to
+ready from its download speed as measured (D208), or as advertised where nothing was; hourly rate while preparing.
+
+| Step | What the operator sees |
+|---|---|
+| Bid | Offer chosen, bid placed, won or lost; a lost bid retries within the caps |
+| Instance up | Image pulled, engine answering, dead-man timer armed. A host the provider reports as having come up **without its start-up material** is ended in the same pass and its machine avoided (D65): it has no timer and no way in |
+| Models | Per-model download progress, gigabytes so far, download cost so far against the estimate. **Each model is loaded and pinned as soon as its own download finishes, while the rest are still downloading** (D57), so the loading of one overlaps the download of the next |
+| Verify | Its model loads and stays resident; a short clean generation. Readiness is unchanged by D57: a rented host joins on the model it was bought for (D277) |
+| An image that cannot load a build | A vLLM machine is never started from an image whose release's model registry is known to list none of the architectures one of its builds' configurations names, each a generative class (`…ForCausalLM`, `…ForConditionalGeneration`; any other class unlisted is unknown) (D366; plugin-interfaces.md §"Choosing the build per machine"): the chooser passes such an image over, refusing the offer before its bid where none is left (`offer_refused`, *architecture: …*), and where every image the machine could start from is such a one — the tracked lines, `image:`, `images:`, or a platform's own — no machine is rented and no market asked: said once for each demand until it changes (`rent_refused`, `numbers.architecture`: *no machine is rented for m: the vllm image this machine would start from (vllm/vllm-openai:v0.35.0) does not list ExampleMoeForCausalLM, which example/big-moe needs; name an image for its profile (rented.profile_images.p) or wait for a vllm release that lists it*), in the plan's acquire steps (`architecture`), the market view's next host (`next_host.architecture`) and a workload's plan (refused, the market not asked). A profile with no such image is chosen for the next machine while another cannot be rented. A profile's own image (`rented.profile_images`) is never checked, and **unknown never refuses** — a build whose configuration or a release whose registry was not read, or a tag naming no release. The supervisor reads what is missing — for the shared lease's builds and every workload's — in the background, at most once a minute, the hub at the directory's pace, a build's configuration again after a week; and says once (`profile_image_unneeded`) where a profile's own image may go, the engine's first image now listing every architecture of its builds. An owned vLLM host is not checked |
+| Size | Worker count for this hardware and model set; engine parallelism set to match |
+| Failing alike | A machine released never having served, for a failure its agent or engine said — an image that does not carry what its builds need (D146), models that could not be served, a build its engine will not pull (not a link cut or found too slow), a set that would not stay resident — is counted for what it was rented for: its lease and its workload's group (D118), or on the shared lease the model profile it was bought as (D111), else the models it was bought for (D94). **The second in a row to fail the same way stops renting for it** (`SAME_FAILURE_STOPS_AFTER`, D313): the same way is the same words once each machine's own names (its host, instance, machine and offer ids) and every word holding a digit, with its unit, are taken out — *21.4 GB free*, *21.3 GB free* and *980 MB free* read alike — and, where an agent's long words were cut to their end (`…`), the same before the cut and in the six or more words after it both hold. In a row means one after another: a machine rented before the last one counted had failed is not counted again, so two rented together that meet one passing fault count once; nor is a machine that served, nor one twice. Said once — an event `renting_stopped` with the last machine's words — and while it holds, as the refusal of every rental for it (*renting stopped for workload w (m): 2 machines in a row failed their preparation the same way, the last saying: … — another would fail so too, and nothing is rented for it until …*), in the plan's acquire step (`renting_stopped`), in `/pool/status` under each open lease (`renting_stopped`) and in the workload's view and its Now line. A profile stopped — or, on the shared lease's machine per model, a model — is passed over for the next machine while another can be rented. No machine is avoided for it (D304): it stops across machines. A release not in the machine's words — a download too slow, an engine that never started, not ready in time, idle, evicted — neither counts nor clears the count; a machine of the same demand that becomes ready clears it. **It resumes on the operator's act**, said once (`renting_resumed`): the lease's dollars or hours raised (`gpm workload extend`, a lease extended), the pool's configuration applied, or another lease or the workload made again — another demand. There is no cool-down. The count and the stop are the supervisor's memory: a supervisor restarted rents again |
+| Given up | A host whose engine never answers within `max_starting_minutes` is destroyed and its machine avoided; where the provider offers it, the event quotes what the machine's own boot output said (D78) — data, shown to the operator, never acted on |
+| Not ready in time | A host still `scheduling` or `preparing` after `max_preparing_minutes` is destroyed and its machine avoided. The clock starts each time the host enters those states — at rental, adoption (D50), a resize that relaunches its engine (answering yet or not, hosts-routing-capacity §2.3), or a re-bid — never at creation, and a `draining` host is finishing its work and is never judged by it |
+| Listen | The engine binds **loopback only** (D77). The pool dials it through a forward into the machine, never across the network, so it has no reason to accept a connection from anywhere else — and a provider image that publishes the engine's port would otherwise leave an unauthenticated engine on the open internet |
+| Ready | Cost to date, hourly cost from here |
+
+**When ready it joins the pool**: a `ready` rented host at its normal priority, with a
+**hold-until** time from the preparation's limit — otherwise idle release would reap it minutes
+later for having no traffic yet. Nothing else is offered: a request asking anything else when
+ready is refused.
+
+## 9. Tearing down
+
+| Trigger | Action |
+|---|---|
+| Unused for `idle_minutes` (2) | **idle** — it runs on, and the lease's standing demand no longer brings capacity back (D64) |
+| Still unused `destroy_idle_minutes` (5) after its last request | destroy. Unset, this limit follows `idle_minutes` at the same ratio |
+| Load returns while a host is idle | it serves it **at once**, as any ready host |
+| Overflow gone for 600 s | same, one host at a time. Deliberately slower than the 120 s scale-up, so capacity does not flap. Not a host alone serving a model only a rented machine serves (§5.2): the overflow says nothing of that model, so it goes only by the idle limits above |
+| Lease closed or expired | drain all rented hosts → destroy |
+| Lease budget nearly spent | stop admitting requests to rented hosts while the remaining dollars still cover the drain window, then drain → destroy |
+| Evicted and not worth holding | destroy, so storage stops billing |
+| Unhealthy and quarantine did not clear it | destroy; replace if the overflow remains |
+| Operator: `gpm release <host>` | drain → destroy |
+| Operator: `gpm down --all` | the panic button — destroy everything now, no drain, verified |
+| Operator: `gpm stop --release` | drain → destroy everything, then stop |
+
+**The lease says what may be spent, not that it must be (D64).** Once a host has been given up
+for being unused, the lease's standing demand does not bring capacity back by itself; *measured
+load* does — every ready worker busy on two passes running, or a request that waited, or was
+refused for waiting, in the last half minute — and so does a request asking for a
+model only a rented machine serves (§5.2), for that model's machine. A prepared host's hold (§8) stops it being reaped as
+surplus; it does not shelter a host nobody is using.
+
+**Order:** reverse routing priority, then highest cost per worker, then fewest busy workers.
+
+**Drain:** stop routing to the host; let busy workers finish for up to `drain_timeout_s`
+(default 300); then release regardless — anything still running reaches its client as an
+interrupted stream.
+
+**Destroy, always:** a rented host is given up by destroying it, which ends all billing and
+loses the disk. Stopping a host to keep its disk is not in this core
+([lite/extension-points.md](../lite/extension-points.md)).
+
+### 6.3 What a machine has done here (D69)
+
+Built from the logs the pool already writes — the decision log joined to the request log — so a
+pool that has been running has this without collecting anything new. Per machine: how many times
+it was rented, how many of those reached `ready`, how long that took, how often it was evicted
+or failed, how many requests it served, its median service time, and its measured throughput
+where the engine reported one.
+
+`GET /pool/machines`, and `gpm machines`, show it. It is judged on its own before any model is
+asked to advise on it (D69's order), and an advisor — when there is one — reads the same view
+through `machine_history` (D70).
+
+## 10. Strategies are tested without spending
+
+Every strategy is a pure function of (market snapshot, host state, lease, configuration) →
+decision. They are unit-tested against the **fake provider**, which can replay a scripted
+market — floors spiking and returning, a bid lost between search and create, an instance stopped
+by the provider, an eviction mid-run. **No test needs a cloud account.** *(Post-v1: market
+samples recorded by a running pool become a replay set for scoring candidate strategies on
+dollars spent, evictions and capacity-hours delivered.)*
+
+## 11. Configuration sketch
+
+```yaml
+pool:
+  name: default
+  models: [my-model:7b, my-embedder]          # the set: each machine holds one of these
+  context_length: 32768
+  max_run_s: { my-model:7b: 900 }              # D314: the longest one run of a shared model may take; unset, none
+  upstream_read_timeout_s: 300                 # D321: the longest an engine may stay silent; the floor of a learned whole-answer wait
+  first_run_wait_s: 3600                       # D321: the wait for a whole answer of a build that never answered whole anywhere
+  app_keys_file:   ~/.config/gpm/default.app-keys      # hashed
+  admin_keys_file: ~/.config/gpm/default.admin-keys   # owner-only; on Windows, under the profile (D163)
+router:
+  listen: 127.0.0.1:11435
+  queue_timeout_s: 30                          # must stay below the SDK's time to first byte
+  retry_other_host: once
+  session_affinity: within_tier                # within_tier | off (D244); across_tiers is not built
+  session_affinity_idle_s: 1800                # how long a session's host is remembered after its last request
+  session_build_consistency: off               # post-v1
+
+limits: { max_rented_hosts: 2, max_hourly_burn: 1.50 }
+
+hosts:
+  workstation:
+    kind: local
+    url: http://127.0.0.1:11434
+    capabilities: [apple-silicon]              # declared; omit and it is inspected
+    workers: auto                              # a number here can only lower the profile's ceiling
+    models: [{ name: my-model:7b, residency: pinned, max_run_s: 1800 }]
+    #   this host's one model; its entry may say how it is held (D272) and the longest one run of
+    #   it may take here, over the model's own (D321)
+  lab-box:
+    kind: fixed-remote
+    transport: { type: tunnel, ssh: user@lab-box.internal }
+    capabilities: [cuda]
+    workers: 4
+    models: [my-embedder]
+  office-gpu:
+    kind: fixed-remote
+    transport: { type: https, url: https://gpu.example.internal, auth: { bearer_env: OFFICE_GPU_TOKEN } }
+    workers: auto
+
+rented:
+  marketplace:
+    kind: rented-interruptible
+    providers: { <connection name>: { type: <provider plug-in name> } }   # D129
+    # each may set its own cap_safety_margin and margin_without_reported_charges (D318)
+    mode: cheaper                              # the default (D320): bid, spot and on-demand offers, the
+                                               # cheapest expected wins; interruptible · on_demand narrow it
+    transport: { type: tunnel }
+    image: <pinned engine image>               # never a floating tag
+    # Until both min_disk_gb and max_all_in_hourly are named, renting is not set up and nothing
+    # is rented (D172); search_profiles always name both.
+    offer_policy: { min_vram_gb: 64, min_disk_gb: 60,          # the disk each host is rented with
+                    max_all_in_hourly: 0.60,                   # the most per host-hour, all-in; bids stop here
+                    max_download_per_gb: 0.01 }
+    scale:    { scale_up_after_s: 120, scale_down_after_s: 600, min_useful_hours: 1, one_at_a_time: true }
+    bidding:  { strategy: floor_plus_premium, premium: 0.02,
+                on_demand_crossover: 0.8, attempts: 3, retry_market_every_min: 10 }
+    spend:    { cap_safety_margin: 0.10, margin_without_reported_charges: 0.25, drift_alert: 0.15 }  # a connection's own where set
+    teardown: { idle_minutes: 2, destroy_idle_minutes: 5, drain_timeout_s: 300, deadman_minutes: 20, deadman_action: destroy }
+
+capacity_profiles:                             # workers per hardware class; first match wins
+  - match: { hardware: "1x RTX PRO 6000 Max-Q" }  # the offer's hardware, compared whole
+    max_workers: 6
+    note: "measured: latency flat from 4 to 6 in flight"   # the evidence, shown where it is used
+  - { match: { capability: cuda, min_gpu_memory_gb: 80 }, max_workers: 4 }
+  # no match → rented.workers
+
+calibration:                                   # memory-ceiling constants, per model set
+  "<model set>@32k": { fixed_gib: 10.0, per_worker_gib: 7.6, operate_at: 0.67 }
+
+stats:                                         # D194, D195; null keeps for ever
+  keep_requests_days: 30                       # request log, decisions, superseded spend rows (7 at least)
+  keep_rollups_days: 400                       # the hourly stats the dashboards read
+  rollup_interval_s: 60
+
+console:
+  try_models:                                  # D241; absent: on where both listeners are on loopback, off elsewhere; false: off
+    router_url: "https://pool.example:8443"    # the router, as the operator's browser reaches it
+    console_origins: ["https://console.example:8444"]  # the console's address(es): the only origins the router answers a browser for
+```
+
+The numbers are illustrative defaults, not recommendations for any particular hardware.

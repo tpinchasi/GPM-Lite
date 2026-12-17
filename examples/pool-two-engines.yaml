@@ -1,0 +1,53 @@
+# For operators: a pool that rents machines of two engines side by side — a chat model on
+# Ollama and a larger chat model on vLLM (D211). See docs/several-engines.md.
+# Merge into your own pool.yaml; keys and other secrets stay out of this file. `auth` comes from
+# your own file: this one does not load without it.
+
+pool:
+  name: two-engines
+  model_set: ["gemma4:31b", "big-chat"]
+
+catalog:
+  gemma4:31b:                   # chat: Ollama fetches the tag from its own library
+    variants:
+      - { tag: "gemma4:31b", engine: ollama }
+  big-chat:                     # a larger chat model, from the model hub, on vLLM
+    variants:
+      - { tag: "Qwen/Qwen3-32B-AWQ", engine: vllm, size_gb: 19.0 }
+
+hosts: []                       # this example rents everything; your own machines may sit beside
+
+limits:
+  max_rented_hosts: 2
+  max_hourly_burn: 1.60
+
+rented:
+  providers:
+    vast: { type: vast }
+    runpod: { type: runpod }
+  ssh_key: ~/.ssh/id_ed25519    # RunPod puts no account key on a machine: the pool puts this one's public half there
+
+  # Each profile is the one model a machine holds, and the machine runs that profile's engine.
+  model_profiles:
+    chat: [gemma4:31b]          # a model listed alone: its one machine build is used (Ollama's)
+    big: [big-chat]             # its one build is vLLM's
+  rent_profiles: [chat, big]
+
+  # The engine for a build that names none, and for a workload that names no profile.
+  engine: ollama
+  # How an engine's machines start, other than rented.engine's (whose settings are the top-level
+  # image, engine_start, ...).
+  # engine_setup:
+  #   vllm: { image: "vllm/vllm-openai:v0.29.0" }
+
+  # One search for every profile: the card and disk are raised per profile to what its builds
+  # need, never lowered; the price ceiling is shared.
+  offer_policy:
+    min_gpu_memory_gb: 24
+    min_disk_gb: 100
+    max_all_in_hourly: 0.80
+    max_download_per_gb: 0.01
+    exclude_hardware: ["CMP"]
+  teardown:
+    max_starting_minutes: 60    # a large image and 19 GB of weights take longer than the default 10 minutes
+    max_preparing_minutes: 60

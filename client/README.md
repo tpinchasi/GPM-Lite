@@ -1,0 +1,641 @@
+# gpm-client
+
+The client SDK for a **GPM pool** — a single endpoint that serves inference from whatever
+the operator has: their laptop, a fixed remote box, an instance rented on a bidding
+marketplace for the next twenty minutes, or a hosted model API (Anthropic, OpenAI, Ollama's
+cloud, …) paid per token. Your application never learns which.
+
+You need three things from whoever runs the pool: **a URL, an app key, and the names of the
+models it serves.** Nothing else — not host lists, not provider names, not bids.
+
+There are no release wheels yet, and the package is not on PyPI. Install it from a clone of
+[the repository](https://github.com/tpinchasi/GPM-Lite) (its only dependency is `httpx`):
+
+```sh
+git clone https://github.com/tpinchasi/GPM-Lite.git
+pip install ./GPM-Lite/client
+```
+
+**The URL is the pool's root**, `http://127.0.0.1:8080`; the SDK adds the paths itself. The
+address a pool hands out, ending in `/v1`, works as given too: the SDK takes the `/v1` off.
+OpenAI's client wants the `/v1` address and Anthropic's the root (below).
+
+## The thing worth knowing first
+
+A pool's capacity moves. A rented host can be outbid mid-afternoon and replaced by another;
+every worker can be busy; a host can be loading models. So the pool answers "not now, try in
+`n` seconds" far more often than a fixed server does, and **this SDK waits and retries by
+default**. You opt *out* of waiting, not in.
+
+That single decision is why the SDK exists. Without it every app that talks to a pool grows its
+own retry loop, and they all get it subtly wrong in the same places: retrying a stream that has
+already delivered half its output, retrying a bad API key forever, or ignoring the
+`Retry-After` the pool actually sent.
+
+## Two ways in
+
+### 1. Inject the transport (the main path)
+
+The SDK's core is an **`httpx` transport**, not a wrapper function. Give it to any library that
+lets you supply an `httpx` client, and the waiting happens underneath code you do not change:
+
+```python
+import httpx
+from gpm_client import pool_transport
+
+http = httpx.Client(
+    base_url="http://127.0.0.1:8090",
+    headers={"Authorization": f"Bearer {APP_KEY}"},
+    transport=pool_transport(),
+)
+
+# From here on this is OpenAI's chat API, passed through untouched.
+reply = http.post("/v1/chat/completions", json={
+    "model": "gemma4:26b",
+    "messages": [{"role": "user", "content": "hello"}],
+})
+print(reply.json()["choices"][0]["message"]["content"])
+print(reply.headers["X-GPM-Served-Model"])   # e.g. gemma4:26b-mlx
+```
+
+Use `async_pool_transport()` with `httpx.AsyncClient`. Both take an optional `RetryPolicy`.
+
+**Two API formats, passed through untouched.** The pool serves OpenAI's paths —
+`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/transcriptions` — and
+Anthropic's — `/v1/messages` and `/v1/messages/count_tokens`. Write your app in either; every
+model in the pool is reached in both. A request goes unchanged to a host that speaks its format.
+It is translated only when the model is served in the other one, as with Claude asked for in
+OpenAI's format or an open model asked for in Anthropic's.
+
+What a translation cannot carry is refused by name, `400 unsupported_feature`, rather than
+quietly lost. Into OpenAI's format that is thinking, PDF documents, citations and server tools;
+into Anthropic's it is `logprobs`, `n` and `response_format`. Send `X-GPM-Unsupported: drop` to
+have them dropped instead. The answer then names what was dropped in `X-GPM-Dropped`.
+
+A pool of Ollama hosts also answers Ollama's own `/api/chat`, `/api/generate` and `/api/embed`,
+for apps already written against them.
+
+### 2. `PoolClient`, for scripts
+
+When you just want the text and are not already inside some client library:
+
+```python
+from gpm_client import PoolClient
+
+pool = PoolClient()                    # reads GPM_URL and GPM_API_KEY
+reply = pool.chat("gemma4:26b", [{"role": "user", "content": "hello"}])
+
+reply.content         # the text
+reply.served_model    # "gemma4:26b-mlx" — the build that actually ran
+reply.host            # "laptop"
+reply.wait_s          # 0.042 — seconds queued, not generation time
+reply.cost_usd        # what a hosted API's answer cost; None from a machine
+reply.raw             # the whole response body, untouched
+
+vectors = pool.embed("nomic-embed-text:latest", ["some text"])
+pool.close()          # or use it as a context manager
+```
+
+`chat()` posts to OpenAI's `/v1/chat/completions`. Any field of that API goes through as a
+keyword: `max_tokens=`, `temperature=`, `tools=`, `format=` (sent as `response_format`).
+`PoolClient(api="ollama")` uses Ollama's own `/api/*` paths instead.
+
+`AsyncPoolClient` is the same with `await`, `aclose()` and `async with`.
+
+For a batch driver that should not start until there is somewhere to run:
+
+```python
+pool.wait_until_ready(timeout=600)     # raises PoolUnavailable if nothing becomes ready
+```
+
+What the pool says of itself — the models it serves, its machines' states, the supervisor's and
+its limits — is `pool.status()`, the JSON of
+`GET /pool/status` as the pool sends it:
+
+```python
+pool.status()["model_set"]             # e.g. ["gemma4:26b", "whisper-he"]
+```
+
+### 3. A workload of your own, created from code
+
+A **workload** is capacity reserved for one program: its own hosts, its own key, its own latency
+target, and a dollar budget it cannot pass. An operator can create one for you, or, if they give
+your program a **provisioning key** (`gpmp_…`), the program creates, uses and ends its own,
+entirely from code.
+
+**What you need from the operator.** A provisioning key and the limits it carries. The operator
+makes it with:
+
+```sh
+gpm provisioner create my-app --models gemma4:26b,gemma4:e4b \
+    --max-spend 5 --max-spend-per-day 10 --max-hours 4 --max-open 1
+```
+
+The key can create workloads only for those models, up to those limits. It cannot request a
+completion and cannot reach the control API. Put it in `GPM_PROVISIONING_KEY`, and the pool's
+URL in `GPM_URL`.
+
+**Price it first, then create it.** Pricing spends no money. Creating opens a lease and starts
+renting hosts:
+
+```python
+from gpm_client import WorkloadProvisioner, WorkloadRefused
+
+with WorkloadProvisioner() as provisioner:            # reads GPM_URL and GPM_PROVISIONING_KEY
+    plan = provisioner.plan_workload("gemma4:26b", latency_s=30, parallel=30, hours=2, max_spend=5)
+    if plan["refused"] or not plan["within_grant"]:
+        raise SystemExit(plan["refused"] or "outside this key's grant")
+    print(plan["hosts_at_start"], plan["reasons"])
+
+    with provisioner.workload("gemma4:26b", latency_s=30, parallel=30, hours=2, max_spend=5) as w:
+        reply = w.client.chat("gemma4:26b", [{"role": "user", "content": "hello"}])
+        print(reply.content)
+    # leaving the block ends the workload, and its hosts are released
+```
+
+- `latency_s`: the 95th-percentile answer time each request should meet.
+- `parallel`: how many requests you will send at once. The pool sizes hosts for it.
+- `hours`: the most it runs. `max_spend`: the most it spends, in dollars. Both are hard limits.
+- `machines`: `"roi"` (the default) lets the pool choose by expected cost among interruptible
+  machines (a bid or a provider's spot price — cheaper, and can be taken away) and on-demand ones
+  (a fixed price). `"on_demand"` and `"interruptible"` fix the choice.
+- `idle_end_minutes`: once serving, the workload ends after this many minutes with no request.
+  It defaults to the grant's (usually 15).
+- `max_run_s`: the longest one run of the model may take, from when the pool sends it to an
+  engine until the answer has all come back. Past it the pool stops the model and answers
+  `504 run_limit_exceeded` (`PoolRequestError`, never retried); a stream already begun is cut,
+  which the SDK raises as `PoolStreamInterrupted` once some of it has arrived. Seconds, or `"unlimited"`; unset, no limit.
+  With `models=`, each model takes its own: `{"chat": {"latency_s": 20, "parallel": 8, "max_run_s": 120}}`.
+
+A plan searches every provider the pool rents from, and providers limit searches by a daily
+quota, so plan once rather than in a loop.
+
+**Bursts: what happens when your hosts are all busy.** By default a request waits for one of
+your workload's own workers. A rented burst lets it go further, within a budget you set:
+
+```python
+w = provisioner.workload(
+    "gemma4:26b", latency_s=30, parallel=30, hours=4, max_spend=10,
+    bursts={
+        # If the load stays above your hosts for 10 minutes, rent up to 2 more, paid from max_spend.
+        "rented": {"after_min": 10, "max_hosts": 2, "budget": {"per_day": 5}},
+    },
+)
+```
+
+- **A budget bounds time:** `per_day` and/or `per_month`, in UTC, inside `max_spend`. Nothing is
+  rented past it.
+- **Change it while it runs:** `w.set_bursts({...})`. The policy you send replaces the old one;
+  `{}` turns it off. What was already spent today still counts.
+- **No hosted APIs.** A workload a program makes never reaches a hosted API: those are paid from
+  the pool's own hosted budget, which only the operator sets. A hosted burst, or `parallel=0`
+  (a model served by hosted APIs alone), is refused with `WorkloadRefused`.
+
+**Several models in one workload.** Each model gets its own target, and hosts of its own: a
+machine holds one model. Send requests for any of them through the same `w.client`:
+
+```python
+w = provisioner.workload(
+    models={"gemma4:26b": {"latency_s": 30, "parallel": 30},
+            "gemma4:e4b": {"latency_s": 30, "parallel": 30}},
+    hours=1.75, max_spend=5,
+)
+```
+
+**A model on another engine: name its profile.** A pool may rent machines of several engines,
+one per *model profile* its operator defines (a chat model on Ollama, a larger one on vLLM). Without a profile, a workload is given the build of the pool's default rented engine;
+a model that engine has no build of is refused, and the refusal names the profile that holds it.
+Name that profile, in `workload()` and in `plan_workload()`:
+
+```python
+w = provisioner.workload("big-chat", latency_s=60, parallel=1, hours=2, max_spend=3,
+                         profile="big")
+```
+
+A profile holds one model, so a workload naming one serves that model alone. It chooses
+only which build the hosts fetch: the models are still the grant's, and the budget, the grant's
+limits and the pool's caps apply as without one. The operator says which profiles there are.
+
+**Waiting for it.** `workload()` returns as soon as the workload is created. Its own hosts take
+minutes to rent, download the models and start. Meanwhile your requests may be answered on the
+pool's shared hosts, a small share of them, if the grant allows borrowing. The SDK waits and
+retries when they are busy. To wait for hosts of its own instead:
+
+```python
+w = provisioner.workload("gemma4:26b", latency_s=30, parallel=30, hours=2, max_spend=5,
+                         wait_until="serving", timeout_s=1800)   # ends it again if it never serves
+```
+
+`w.state()` returns its state at any time: `preparing`, `serving`, `ending` or `ended`, whether
+it is borrowing, its hosts and their busy workers.
+
+**Without a `with` block**, for a service that keeps a workload across many calls:
+
+```python
+w = provisioner.workload("gemma4:26b", latency_s=30, parallel=30, hours=4, max_spend=10)
+...                         # w.client, w.state(), w.name, w.models
+w.end()                     # always end it when done; ending twice is harmless
+```
+
+**Using your own HTTP client.** `w.key` is the workload's key and `w.base_url` the pool's URL.
+Use them as in section 1, with `pool_transport()`. The key is made in your program and only its
+hash is sent, so the pool never holds it. **Keep it in memory only:** if the process loses it,
+nothing can recover it.
+
+**When creating is refused.** `workload()` and `plan_workload()` raise `WorkloadRefused`, with
+the pool's reason in `detail`, for example:
+- "this key has 1 workload(s), at its limit of 1";
+- "at most $5.00 per workload";
+- "'big-chat' has no build rented hosts can serve (…); name a profile that holds it: big";
+- "programs committed $8.00 in the last 24 hours; $5.00 more would pass the pool's $10.00 a day".
+
+For the daily limit, a workload that has ended counts what it actually spent; one still open
+counts its whole budget.
+
+**If your program dies without ending it**, the pool ends it on its own:
+- once serving, after its idle cutoff with no requests;
+- whatever its state, when its hours or its budget run out.
+
+It never spends more than `max_spend`. A program that is restarted cannot take back a workload
+it made, because the key existed only in the old process. Create a new one; the old one ends at
+its idle cutoff.
+
+## Beyond chat: pictures in a chat, speech to text, ranking
+
+Ask the operator which models the pool has for each of these. A model name is the same kind of
+logical name as for chat: the pool picks the build that suits the host that gets the request.
+
+### Pictures in a chat message
+
+`chat()` takes any message parts. `image_part()` turns a file into a part that carries the
+picture inside the request, which is the only way the pool accepts one:
+
+```python
+from gpm_client import PoolClient, image_part
+
+with PoolClient() as pool:
+    reply = pool.chat("gemma4:26b", [{"role": "user", "content": [
+        {"type": "text", "text": "What is the total on this receipt?"},
+        image_part("receipt.jpg"),            # a path, bytes, or an open binary file
+    ]}])
+    print(reply.content)
+```
+
+- **Pictures go to builds that can see them.** If the model has a build that cannot, the pool
+  sends your picture to one that can, or waits for one. If none of its builds can, the answer is
+  `400 input_not_accepted`. A picture is never silently dropped.
+- **Inline only.** A picture given as a link (`https://…`) is refused `400 media_not_inline`:
+  the pool will not make a GPU host fetch addresses from its own network. `image_part()` reads
+  the file and inlines it.
+- With `PoolClient(api="ollama")`, the engine's own shape applies instead: base64 strings in the
+  message's `images` list.
+
+### Speech to text
+
+A recording is not a chat message. It is uploaded to OpenAI's transcription path, and
+`transcribe()` does that for you:
+
+```python
+with PoolClient() as pool:
+    t = pool.transcribe("whisper-large-v3-turbo", "voice-note.m4a", language="he")
+    print(t.text)
+    print(t.served_model, t.host, t.wait_s)
+```
+
+- **`language`** — name it when you know it. Whisper detects a language on its own, but naming
+  it is more accurate, and for a language-specific fine-tune it is what the model was trained on.
+- **`response_format="verbose_json"`** returns `t.segments`, each with its start and end, where
+  the build provides them. `"text"` returns plain text in `t.text` either way.
+- **`prompt`** — words the recording is likely to contain (names, jargon), to help spelling.
+- **One upload is at most 24 MB** unless the operator set otherwise — about 12 minutes of 16 kHz
+  WAV, or 20 or more of MP3 or M4A. Split longer recordings and send the parts. Over the limit
+  is `413 request_too_large`, refused before the file is read.
+- **A very long recording can run past the pool's wait for it** — per model and host, set by
+  the operator or learned from the model's recent runs (see [Timeouts](#timeouts)). That is
+  `504 generation_timeout`, and it is not retried: re-sending it would take as long again.
+- **`transcribe()` waits at least 900 s for the text** once the recording is sent, or the
+  client's own read timeout where that is longer, or what the pool says it waits for the model
+  plus its queue limit and 30 s, where it says (against a pool that publishes
+  it). Its clock also runs while the request queues in the pool, so a recording too long for the
+  pool gets the pool's `504`, rather than the SDK giving up first. `read_timeout_s=` per call
+  sets it outright: `transcribe(..., read_timeout_s=1800)`. If it does run out, that is
+  `PoolRequestError` with reason `read_timeout`, and the recording is not sent again — the pool
+  may still be working on it.
+
+### Ranking documents against a query
+
+For retrieval: put the documents that best answer a query first.
+
+```python
+with PoolClient() as pool:
+    ranked = pool.rerank("bge-reranker-v2-m3", "How do I reset my password?", documents, top_n=3)
+    for r in ranked:
+        print(f"{r.score:.3f}", documents[r.index][:80])
+    print(ranked.served_model, ranked.host, ranked.wait_s)
+```
+
+`rerank()` returns a `Ranking`: a list of `Ranked`, best first, that also carries the facts of
+the call as a `Reply` does.
+
+### With the OpenAI client instead
+
+The pool speaks OpenAI's `/v1` paths, so the official client works against it. Give it the
+pool's transport and it waits for capacity like `PoolClient` does, and turn the OpenAI client's
+own retries off, since the transport already waits and retries where that is safe:
+
+```python
+import httpx
+from openai import OpenAI
+from gpm_client import pool_transport
+
+client = OpenAI(base_url=f"{POOL_URL}/v1", api_key=APP_KEY, max_retries=0,
+                http_client=httpx.Client(transport=pool_transport(),
+                                         timeout=httpx.Timeout(900, connect=5)))
+
+with open("voice-note.m4a", "rb") as audio:
+    print(client.audio.transcriptions.create(model="whisper-large-v3-turbo", file=audio, language="he").text)
+```
+
+Left on, the 1.x and 2.x releases of the OpenAI client send a refused request twice more. With
+those releases a refusal reaches you as the client's `APIConnectionError`, whose `__cause__` is
+the `PoolRequestError` with the pool's reason; later releases raise the `PoolRequestError`
+itself. The 900 s read timeout is there for transcriptions, as `transcribe()` uses (above).
+
+### With Anthropic's client
+
+Apps written with Anthropic's SDK point it at the pool the same way. The pool reads the app key
+from `x-api-key`, as that client sends it, and never passes it on to a host:
+
+```python
+import httpx
+from anthropic import Anthropic
+from gpm_client import pool_transport
+
+client = Anthropic(base_url=POOL_URL, api_key=APP_KEY, max_retries=0,
+                   http_client=httpx.Client(transport=pool_transport()))
+
+message = client.messages.create(model="gemma4:26b", max_tokens=300,
+                                 messages=[{"role": "user", "content": "hello"}])
+print(message.content[0].text)
+```
+
+Anthropic's client adds `/v1/messages` itself, so `base_url` is the pool's root. Any model works
+here, open models included: where the model is served in OpenAI's format, the pool translates
+the request, the answer and the stream. The answer's `X-GPM-Translated` header says so. The
+pool's own refusals on these paths come in Anthropic's error shape,
+`{"type": "error", "error": {...}}`, with `reason` and `detail` beside it.
+
+## Hosted model APIs: answers paid per token
+
+An operator can add hosted model APIs to the pool: Anthropic, OpenAI, Groq, Together, Ollama's
+cloud and others. Your app asks for a model by name as always. Two things change when a hosted
+API answers:
+
+- **The pool's own machines come first.** A request goes to a hosted API only after it has
+  waited the operator's set time for a machine, or at once for a model no machine runs, such as
+  Claude. It goes only if its worst-case cost fits the pool's hosted budget, which the operator
+  sets and every hosted answer counts towards; when it is spent, the answer is
+  `503 hosted_budget_spent`, and the SDK waits for a machine as for any other `503`.
+- **Every hosted answer carries its cost.** A whole answer carries `X-GPM-Cost-USD`, which is
+  `reply.cost_usd` in the SDK. A streamed answer carries `X-GPM-Cost-Max-USD`, the most it can
+  cost, since the headers go out before the usage that prices it. The exact figure is charged
+  when the stream ends.
+
+What you send reaches that provider, so ask the operator which models are served by a hosted
+API if that matters to your data. When a provider refuses a request, as when it is too long
+for the model, the refusal comes back as the provider said it and costs nothing.
+
+### When the pool cannot do what you asked
+
+| Answer | Meaning |
+|---|---|
+| `400 kind_not_served` | No build of that model does this — a transcription asked of a chat model, say, or ranking on a pool that has no engine for it. Ask the operator for a model that does |
+| `400 input_not_accepted` | None of the model's builds accepts what you sent (a picture, sound) |
+| `400 media_not_inline` | A picture or sound was given as a link, or as a part type the pool does not accept |
+| `400 bad_upload` | The upload could not be read as one clean form, or named the model twice |
+| `400 content_encoding` | The body was sent compressed (a `Content-Encoding` other than identity). Send it uncompressed |
+| `400 unsupported_feature` | The request had to be translated to the other API format, and carries something that format cannot (named in `detail`). Send `X-GPM-Unsupported: drop` to have it dropped instead |
+| `404 unknown_path` | The path is not one any engine this pool runs answers — a typing error, or an engine's own path the pool does not forward |
+| `413 request_too_large` | Over the pool's size limit |
+| `504 generation_timeout` | The work outlasted the pool's wait for it — for a whole answer, its model's on that host; for a stream, the longest an engine may stay silent. `detail` says the wait and where it came from; not retried |
+| `504 read_timeout` | The SDK's own: no answer within its read timeout after the request was sent. Not sent again — the pool may still be working on it |
+
+Each is a `PoolRequestError` with `.reason` and `.detail`, raised at once. A `503` that only
+means "busy" — including `uploads_full`, when the pool is holding as many uploads as it allows,
+and `hosted_budget_spent`, when only a hosted API could answer and its budget has no room left —
+is waited out as usual.
+
+## Configuration
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `GPM_URL` | `http://127.0.0.1:8080` | The pool's app-facing endpoint: its root, or its `/v1` address |
+| `GPM_API_KEY` | — | Your app key. **Required**, loopback included |
+| `GPM_MAX_WAIT_S` | `1800` | Total seconds the SDK will spend waiting for capacity |
+| `GPM_PROVISIONING_KEY` | — | A provisioning key, for `WorkloadProvisioner` only (section 3) |
+
+`PoolClient(base_url=..., api_key=...)` overrides the first two per client.
+
+The app key is **not** the admin key, and the pool will refuse it if you try: an application
+that can ask for a completion must not thereby be able to open a lease or release a host. If
+you are handed a key starting `gpmx_`, that is the wrong one — ask for a `gpma_` key.
+
+## What the SDK does when the pool says "not now"
+
+| What happened | What the SDK does |
+|---|---|
+| `503` with a `Retry-After` | Waits exactly that long, then retries |
+| `503` without one | Exponential back-off, 2 s → 60 s, with jitter |
+| Transport error **before** any byte arrived — a refused or dropped connection | Retries on the same back-off |
+| **Read timeout**: the request was sent and no answer came within the read timeout | **Stops.** Raises `PoolRequestError` (504, `read_timeout`); never sent again |
+| Failure **mid-stream**, after output was delivered | **Stops.** Raises `PoolStreamInterrupted` |
+| `503 no_lease` | **Stops.** Raises `PoolUnavailable` |
+| `401` | Raises `PoolAuthError` |
+| Any other `4xx` — e.g. `404 model_not_in_pool`, `413 request_too_large` | Raises `PoolRequestError` |
+| `504 generation_timeout` or `run_limit_exceeded` | Raises `PoolRequestError`; never retried |
+| Total wait exceeds `max_wait_s` | Raises `PoolUnavailable` |
+
+Four of those deserve their reasoning:
+
+**Mid-stream failure is never retried.** Your code has already consumed half an answer. Only
+you know whether re-running the call is correct, so the SDK refuses to guess.
+
+**A read timeout is never retried.** The request reached the pool, which may still be running
+it: sending it again would run it twice, and work that took too long once takes as long again.
+Allow longer, or send shorter work.
+
+**`no_lease` fails immediately**, unlike every other `503`. The pool sends it when nothing
+will come to serve the model until an operator acts: no host it may use holds it, and only a
+machine the pool would rent could — with no lease open that permits renting — or the pool rents
+none that would. A lease is the operator's spending authority; without one, the pool is not
+permitted to rent capacity, so waiting cannot possibly help. Waiting anyway would burn your
+`max_wait_s` for nothing. Anything that may still come is a `503` you wait out as usual: a host
+of the operator's that is unreachable, or a lease that is open but whose machine is still being
+rented. A workload's key is never told `no_lease`. If you genuinely want to sit there until an
+operator opens one, pass `RetryPolicy(wait_without_lease=True)`: the SDK then waits the
+`Retry-After` the pool sends (60 s), within `max_wait_s`.
+
+**Retrying is safe here** because a chat or generate call has no server-side effect to
+duplicate — the whole conversation travels with each request, and your tools run in your
+process, not the engine's. The same holds for a transcription or a ranking; an upload is kept in
+memory so a retry can send it again.
+
+### Tuning it
+
+```python
+from gpm_client import PoolClient, RetryPolicy, pool_transport
+
+policy = RetryPolicy(
+    max_wait_s=None,                 # None = wait indefinitely; what batch drivers usually want
+    backoff_initial_s=2.0,
+    backoff_max_s=60.0,
+    wait_without_lease=False,
+    on_wait=lambda reason, waited_s, next_try_s: print(
+        f"pool says {reason}; waited {waited_s:.0f}s, retrying in {next_try_s:.0f}s"
+    ),
+)
+
+pool = PoolClient(retry_policy=policy)
+transport = pool_transport(policy)   # or the same policy on the transport path
+```
+
+There is no logging while it waits — if you want to see that, pass `on_wait`. Without it a long
+wait is silent, which is the wrong default for anything running unattended.
+
+## Errors
+
+```python
+from gpm_client import (
+    PoolError,               # base class: catch this to catch everything
+    PoolAuthError,           # 401 — wrong or missing app key
+    PoolRequestError,        # other 4xx, a 504, or a read timeout; carries .status_code, .reason, .detail, .body
+    PoolUnavailable,         # no capacity within the time you allowed; carries .reason
+    PoolStreamInterrupted,   # died after partial output
+)
+```
+
+`PoolUnavailable.reason` is the pool's machine-readable cause — `queue_timeout`, `preparing`,
+`recovering`, `hosts_unreachable`, `no_offer`, `no_lease`, `no_eligible_host` — which is what
+you want in a log line, rather than a stack trace.
+
+## Streaming
+
+Stream through the transport path with `httpx` directly, or through OpenAI's or Anthropic's
+client with the pool's transport; `PoolClient.chat` is non-streaming.
+
+```python
+with http.stream("POST", "/v1/chat/completions", json={
+    "model": "gemma4:26b",
+    "messages": [{"role": "user", "content": "count to five"}],
+    "stream": True,
+}) as response:
+    for line in response.iter_lines():      # server-sent events: "data: {...}"
+        ...
+```
+
+Everything above about mid-stream failure applies: once bytes have arrived, an interruption
+raises `PoolStreamInterrupted` rather than silently starting over.
+
+**If you stop reading, the pool stops working.** Closing the response cancels the upstream
+request and frees the worker immediately — which on a rented host means it stops costing the
+operator money. This is worth knowing if you are tempted to leave streams open.
+
+## Sessions: a conversation stays on the machine that has read it
+
+*A pool that does not keep sessions on one host answers as before, and says no `affinity`.*
+
+Name a session on your calls — one name per conversation or job. An engine keeps what it has read
+of a conversation in the memory of the one machine that read it. The next turn is answered there
+in a fraction of the time, so the pool offers a session the machine that answered it last — among
+the machines it would be given anyway, and never by making it wait.
+
+```python
+import uuid
+from gpm_client import PoolClient
+
+pool = PoolClient()
+session = uuid.uuid4().hex   # one per conversation
+
+history = [{"role": "system", "content": long_instructions}, {"role": "user", "content": "Hello"}]
+first = pool.chat("my-model", history, session_id=session)
+history += [{"role": "assistant", "content": first.content}, {"role": "user", "content": "And then?"}]
+second = pool.chat("my-model", history, session_id=session)
+
+print(first.affinity, second.affinity)   # new kept
+```
+
+`reply.affinity` is `"new"` (the session had no machine yet), `"kept"` (its machine answered),
+`"moved"` (another did: its own was busy or gone), or `None` — no session named, a name longer
+than 200 characters, a hosted API answered, or the operator turned it off. Keep what does not
+change — instructions, tools — at the start of your messages and what changes at the end: an
+engine re-reads everything after the first difference.
+
+## What each answer tells you
+
+Response headers, on every call:
+
+| Header | Meaning |
+|---|---|
+| `X-GPM-Served-Model` | The build that actually ran. May differ from what you asked for |
+| `X-GPM-Host` | Which host served it |
+| `X-GPM-Runtime-Class` | e.g. `apple-mlx`, `cuda-gguf` |
+| `X-GPM-Wait-S` | Seconds spent queued — so queue time is never mistaken for generation time |
+| `X-GPM-Cost-USD` | On a whole answer from a hosted API: what it cost, in dollars |
+| `X-GPM-Cost-Max-USD` | On a streamed answer from a hosted API: the most it can cost |
+| `X-GPM-Translated`, `X-GPM-Dropped` | On an answer translated between API formats: between which, and what was dropped at your asking |
+| `X-GPM-Route` | Where the answer came from: `steady/rented`, `until_ready/shared`, `when_full/hosted`, ... (`reply.route`) |
+| `X-GPM-Affinity` | On an answer from a machine to a call that named a session: `kept`, `moved` or `new` (`reply.affinity`) |
+| `X-GPM-Contract` | The contract version this pool speaks |
+
+`X-GPM-Served-Model` differing from your request is **by design**. If the operator has
+catalogued `gemma4:26b` as a logical name, the pool serves the build suited to the host that
+got your request — the Apple-optimised one on a Mac, the standard one on a CUDA box. A name the
+operator has *not* catalogued is passed through literally and is never substituted, and no
+request can ever cause a model to be downloaded or loaded.
+
+## Optional request headers
+
+Send these yourself on the transport path; `PoolClient` exposes `session_id`.
+
+| Header | What it does |
+|---|---|
+| `X-GPM-Session` | Names the conversation or job a call belongs to (`session_id=`): groups your calls in the pool's request log, and keeps a conversation on the machine that has read it |
+| `X-GPM-Runtime-Class` | Pins the request to hosts serving that class of build — for a run that must not mix builds mid-way |
+| `X-GPM-Unsupported: drop` | Where the request must be translated to the other API format: what that format cannot carry is dropped rather than refused |
+
+## Timeouts
+
+The SDK sets them so you do not have to: **5 s** to connect, **300 s** for a read. The pool's
+own queue timeout is always configured below the SDK's read timeout, so a queued request gets a
+real answer — a worker or a `503` — before your client would give up on it. Override with
+`PoolClient(timeout=httpx.Timeout(...))` if you must, but lowering the read timeout below the
+pool's queue timeout re-introduces exactly the abandoned-work problem the contract prevents.
+
+**A whole answer waits as long as the pool does** (D321). The pool waits for
+each model's answer as long as its operator set for it on that host or model (`max_run_s`), else
+3× its slowest recent run there (never under 300 s), else an hour for a model it has never run.
+It publishes each model's longest wait in `GET /pool/status` (`limits.whole_answer_wait_s`); the
+SDK reads that — at the first call, then every ten minutes, in one short look that is never
+retried — and reads a call's answer for the longer of its own read timeout and that wait, plus
+the pool's queue limit and 30 s: the pool's own answer, its `504` included, arrives first. A
+stream is not widened: it is never silent for long. A pool that publishes no waits leaves every
+timeout as it was; a status look that fails leaves the call's timeouts as they were, and is
+tried again ten minutes later.
+
+`transcribe()` reads for at least **900 s** (or the client's own read timeout, or the model's
+wait, where longer; `read_timeout_s=` per call sets it outright): a recording queues, then runs,
+and the SDK must still be listening when the pool answers `504 generation_timeout`.
+
+## What this package deliberately does not have
+
+No host lists, no provider names, no bids, no leases, no tear-down, no prices. Those belong to the
+operator and the admin key. The one exception is section 3: a program the operator has given a
+provisioning key may create and end its own workloads, within the limits the operator set. If you find yourself wanting one of them in application code, the
+thing you actually want is for the operator to change the pool's configuration.
+
+## Versioning
+
+`X-GPM-Contract` and `GET /pool/status` report the contract version; this SDK speaks contract
+`1`. Adding an optional header is a minor change; changing the meaning of a status code is a
+major one. The full normative contract is
+[docs/spec/app-contract.md](../docs/spec/app-contract.md).

@@ -1,0 +1,44 @@
+[project]
+name = "gpm-server"
+version = "0.1.0"
+description = "GPM router: serves GPU inference from a pool of hosts behind one URL, without an app knowing where the GPU runs."
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.27,<0.29",
+    "uvicorn>=0.30",
+    "pyyaml>=6.0",
+    "pydantic>=2.7",
+    "cryptography>=43",
+]
+
+[project.urls]
+Homepage = "https://github.com/tpinchasi/GPM-Lite"
+Source = "https://github.com/tpinchasi/GPM-Lite"
+Issues = "https://github.com/tpinchasi/GPM-Lite/issues"
+Changelog = "https://github.com/tpinchasi/GPM-Lite/blob/main/CHANGELOG.md"
+
+[project.scripts]
+gpm = "gpm_server.cli:main"
+
+# First-party plug-ins load through the same entry-point mechanism a third party's would.
+[project.entry-points."gpm.providers"]
+fake = "gpm_server.providers.fake:FakeProvider"
+runpod = "gpm_server.providers.runpod:RunPodProvider"
+vast = "gpm_server.providers.vast:VastProvider"
+
+[project.entry-points."gpm.engines"]
+ollama = "gpm_server.engines.ollama:OllamaEngine"
+vllm = "gpm_server.engines.vllm:VllmEngine"
+whisper-cpp = "gpm_server.engines.whisper_cpp:WhisperCppEngine"
+openai-api = "gpm_server.engines.hosted:HostedOpenAIEngine"
+anthropic-api = "gpm_server.engines.anthropic:AnthropicHostedEngine"
+gemini-api = "gpm_server.engines.gemini:GeminiHostedEngine"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gpm_server"]

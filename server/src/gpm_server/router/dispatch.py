@@ -1,0 +1,349 @@
+"""Dispatch: eligibility, strict priority tiers, and the first-come-first-served queue.
+
+docs/spec/hosts-routing-capacity.md §5. Dispatch is a pull: a request goes to an idle worker on
+the highest-priority eligible tier; if none is idle it queues, and the next worker to free up
+takes the oldest request it is eligible for. Priority and queueing are one mechanism.
+
+**A request's workload comes first** (docs/spec/workloads.md §4, D115): it may only reach that
+workload's hosts. While a workload has no ready host of its own it may borrow the shared
+workload's — never while a shared request is queued, and never more than its share of the shared
+ready workers at once. The moment one of its own hosts is ready, borrowing stops.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import math
+import time
+from typing import Any, Callable, Optional
+
+from ..catalog import ResolvedVariant, Traits, select_variant
+from ..models import Host, HostState, Worker, WorkerState
+
+
+@dataclasses.dataclass(frozen=True)
+class Need:
+    model: str
+    wants_schema: bool = False
+    runtime_class_pin: Optional[str] = None
+    #: The host that last answered this request's session (D244): chosen where it is among the
+    #: machines the request would be given to and has a free worker; otherwise load decides.
+    prefer_host: Optional[str] = None
+    #: Engines that can serve the path this request arrived on (D93). Empty means "any" — which
+    #: is every pool running one engine, and is what this meant before pools could run two.
+    #: A request on an engine's own API must never reach a host running a different engine: the
+    #: path is not there, and the host would answer 404 to a request the pool called eligible.
+    engines: frozenset[str] = frozenset()
+    #: The workload the request is for (D115); None is the shared workload.
+    workload: Optional[str] = None
+    #: Whether it may be served on a shared host while its workload has none ready, and the
+    #: share of the shared workload's ready workers all borrowers together may hold.
+    may_borrow: bool = False
+    borrow_share: float = 0.0
+    #: What the request asks for, and what it carries besides text (D142, D143).
+    kind: str = "chat"
+    inputs: frozenset[str] = frozenset()
+    #: When this request may go to a hosted API (S11, D165): a monotonic moment — after it has
+    #: waited its burst's `after_s` for a machine — or None, never (no hosted burst, no budget).
+    hosted_after: Optional[float] = None
+    #: Holds the request's worst case against its budget for a hosted build, or returns None
+    #: where it does not fit (D166). Called under the dispatch lock.
+    reserve: Optional[Callable[[Host, ResolvedVariant], Optional[Any]]] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Assignment:
+    host: Host
+    worker: Worker
+    variant: ResolvedVariant
+    #: Served on a host the shared workload lent (D115).
+    borrowed: bool = False
+    #: How many answers the host was serving once this one was given it — the concurrency its
+    #: latency is measured at, read under the dispatch lock where it cannot move (D115).
+    concurrency: int = 1
+    #: Of those, how many were of the same model (D118).
+    model_concurrency: int = 1
+    #: What is held against a budget for a hosted answer (D166), settled when it ends.
+    hold: Optional[Any] = None
+
+
+class NoReadyHost(Exception):
+    """Nothing in the pool is answering."""
+
+
+class NoEligibleHost(Exception):
+    """Hosts are ready, but none can serve this particular request."""
+
+
+class QueueTimeout(Exception):
+    """Eligible workers exist but stayed busy past the queue limit."""
+
+
+class BudgetSpent(Exception):
+    """Only a hosted API could serve this request now, and its budget has no room for it."""
+
+
+class Dispatcher:
+    def __init__(self, hosts: list[Host]):
+        self.hosts = hosts
+        self._condition = asyncio.Condition()
+        #: Requests waiting for a worker, by request id: what each needs and which hosts it has
+        #: already failed on. A borrower never takes a shared worker a queued shared request could
+        #: use — the shared workload's own requests come first (D115). An entry is removed when
+        #: its request **leaves** `acquire`, never merely when it is woken: a woken waiter has not
+        #: yet re-taken the lock, and a request arriving meanwhile must still see it queued.
+        self._waiting: dict[str, tuple[Need, frozenset[str]]] = {}
+        #: What each build does and takes, from the router's own configuration (D143); set by
+        #: the router's state on every configuration it loads. None: everything is chat.
+        self.traits: Optional[Traits] = None
+
+    def variant_for(self, host: Host, need: Need) -> Optional[ResolvedVariant]:
+        variants = host.variants.get(need.model)
+        if variants is None:
+            literal = host.literal_variants.get(need.model)
+            if literal is None:
+                return None
+            variants = (literal,)
+        return select_variant(
+            variants,
+            host.servable,
+            wants_schema=need.wants_schema,
+            runtime_class_pin=need.runtime_class_pin,
+            kind=need.kind,
+            inputs=need.inputs,
+            traits=self.traits,
+            observed=host.observed_inputs,
+        )
+
+    def eligible(self, need: Need, exclude: frozenset[str] = frozenset()) -> list[tuple[Host, ResolvedVariant]]:
+        own: list[tuple[Host, ResolvedVariant]] = []
+        shared: list[tuple[Host, ResolvedVariant]] = []
+        for host in self.hosts:
+            if host.state is not HostState.READY or host.host_id in exclude:
+                continue
+            if host.hosted and (need.hosted_after is None or need.reserve is None or host.out_of_funds is not None):
+                continue  # only within a hosted burst, and never a provider out of money
+            if need.engines and host.engine not in need.engines:
+                continue
+            # A hosted API is the pool's, and every workload with a hosted burst reaches it on its
+            # own budget — never as borrowing (D165).
+            if not host.hosted and host.workload != need.workload and not (need.workload is not None and host.workload is None):
+                continue  # another workload's host: never
+            variant = self.variant_for(host, need)
+            if variant is None:
+                continue
+            (own if host.workload == need.workload or host.hosted else shared).append((host, variant))
+        if need.workload is not None and need.may_borrow and not self.ready_for(need):
+            return own + shared
+        return own
+
+    def has_ready_host(self, workload: Optional[str]) -> bool:
+        return any(h.workload == workload and h.state is HostState.READY for h in self.hosts)
+
+    def ready_for(self, need: Need) -> bool:
+        """Is a host of the request's own workload ready that holds its model? For the shared
+        workload, any ready host of it, as always. For a workload, per model (D118): with its
+        models apart, one group may be serving while another still comes up, and a request for
+        the second is waiting for its hosts — not ineligible on the first group's."""
+        if need.workload is None:
+            return self.has_ready_host(None)
+        # Holds the model at all — not "can serve this request": a ready host that lacks the
+        # schema or runtime class asked for makes the request ineligible, not the workload
+        # unready (app contract: `no_eligible_host`).
+        return any(
+            h.workload == need.workload and h.state is HostState.READY
+            and (need.model in h.variants or need.model in h.literal_variants)
+            for h in self.hosts
+        )
+
+    @staticmethod
+    def busy_with(host: Host, model: str) -> int:
+        return sum(1 for w in host.workers if w.state is WorkerState.BUSY and w.model == model)
+
+    def lent_workers(self) -> int:
+        """Shared workers serving a borrower right now."""
+        return sum(
+            1 for h in self.hosts if h.workload is None and not h.hosted
+            for w in h.workers if w.borrowed and w.state is WorkerState.BUSY
+        )
+
+    def borrow_limit(self, share: float) -> int:
+        """How many shared workers borrowers may hold at once: the share of the shared ready
+        workers, rounded down — at least one, where there is any."""
+        ready = sum(h.total_workers for h in self.hosts
+                    if h.workload is None and not h.hosted and h.state is HostState.READY)
+        return max(1, math.floor(share * ready)) if ready and share > 0 else 0
+
+    def _shared_request_wants(self, host: Host) -> bool:
+        """Is a queued shared request one this host could serve?"""
+        for waiting, exclude in self._waiting.values():
+            if waiting.workload is not None or host.host_id in exclude:
+                continue
+            if waiting.engines and host.engine not in waiting.engines:
+                continue
+            if self.variant_for(host, waiting) is not None:
+                return True
+        return False
+
+    def _may_take(self, host: Host, need: Need) -> bool:
+        if host.hosted:
+            return True
+        if host.workload == need.workload:
+            return True
+        # Borrowing: after the shared workload's own requests, and within the share — which is
+        # for every borrower together, not each workload's own (D115).
+        if self._shared_request_wants(host):
+            return False
+        return self.lent_workers() < self.borrow_limit(need.borrow_share)
+
+    def knows_model(self, name: str, workload: Optional[str] = None) -> bool:
+        """Does any host of this workload know the name? A workload's hosts say nothing to the
+        shared workload's requests: an app key must not learn another workload's model exists."""
+        return any(
+            name in host.variants or name in host.literal_variants
+            for host in self.hosts if host.workload == workload
+        )
+
+    async def acquire(
+        self,
+        need: Need,
+        *,
+        request_id: str,
+        deadline: float,
+        exclude: frozenset[str] = frozenset(),
+    ) -> Assignment:
+        async with self._condition:
+            try:
+                while True:
+                    candidates = self.eligible(need, exclude)
+                    if not candidates:
+                        # Judged within the request's own workload: a workload with no ready host
+                        # is not "ready but ineligible" because the shared hosts are up, and the
+                        # other way round. A workload's request is judged by its own model's hosts.
+                        if need.workload is not None and not self.ready_for(need):
+                            raise NoReadyHost()
+                        if self.has_ready_host(need.workload):
+                            raise NoEligibleHost()
+                        raise NoReadyHost()
+
+                    assignment = self._take_idle(candidates, request_id, need) if candidates else None
+                    if assignment is not None:
+                        return assignment
+                    # The only way left is a hosted API whose budget is spent: said at once (D166).
+                    if self._only_hosted_and_unaffordable(candidates, need):
+                        raise BudgetSpent()
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise QueueTimeout()
+                    # A request that may spill to a hosted API wakes when it may (D165), not only
+                    # when a machine's worker frees.
+                    wait = remaining
+                    if need.hosted_after is not None and any(h.hosted for h, _ in candidates):
+                        now = time.monotonic()
+                        # ... and when a busy provider's `retry-after` is over.
+                        moments = [need.hosted_after] + [h.cooling_until for h, _ in candidates if h.hosted]
+                        later = [moment - now for moment in moments if moment > now]
+                        if later:
+                            wait = min(wait, min(later) + 0.01)
+                    self._waiting[request_id] = (need, exclude)
+                    try:
+                        # Waiters re-acquire the condition lock in the order they began waiting,
+                        # so the oldest eligible request takes the freed worker.
+                        await asyncio.wait_for(self._condition.wait(), timeout=wait)
+                    except asyncio.TimeoutError:
+                        if wait < remaining:
+                            continue  # the moment to spill: look again
+                        raise QueueTimeout() from None
+            finally:
+                # Leaving — served, refused, timed out or cancelled with its client. A shared
+                # request leaving may be the one a borrower was yielding to: wake them to look.
+                left = self._waiting.pop(request_id, None)
+                if left is not None and left[0].workload is None:
+                    self._condition.notify_all()
+
+    def _take_idle(
+        self, candidates: list[tuple[Host, ResolvedVariant]], request_id: str, need: Optional[Need] = None
+    ) -> Optional[Assignment]:
+        need = need or Need(model="")
+        # Hardware first (D165): a hosted API only once the request has waited its burst's
+        # `after_s` — or at once where no machine could serve it at all.
+        machines = any(not h.hosted for h, _ in candidates)
+        now = time.monotonic()
+        spill = need.hosted_after is not None and (not machines or now >= need.hosted_after)
+        # A provider that answered busy is not free until its `retry-after` is over.
+        candidates = [(h, v) for h, v in candidates if not (h.hosted and h.cooling_until > now)]
+        for priority in sorted({host.priority for host, _ in candidates}):
+            tier = [
+                (h, v) for h, v in candidates
+                if h.priority == priority
+                and h.idle_worker() is not None and self._may_take(h, need)
+            ]
+            # Machines first within a tier too; a hosted API only when spilling, and only one
+            # whose budget holds the request's worst case (D166).
+            hold = None
+            machines_here = [(h, v) for h, v in tier if not h.hosted]
+            if machines_here:
+                tier = machines_here
+            else:
+                affordable = []
+                for host, variant in (sorted(tier, key=lambda pair: (pair[0].load, pair[0].host_id)) if spill else []):
+                    hold = need.reserve(host, variant) if need.reserve is not None else None
+                    if hold is not None:
+                        affordable = [(host, variant)]
+                        break
+                tier = affordable
+            if not tier:
+                continue
+            # Among equals, the machine that last answered the request's session, where it is one of
+            # them (D244); else the least loaded. A hosted API is no machine: its tier is its own.
+            host, variant = min(tier, key=lambda pair: (not (machines_here and pair[0].host_id == need.prefer_host),
+                                                        pair[0].load, pair[0].host_id))
+            worker = host.idle_worker()
+            assert worker is not None
+            worker.state = WorkerState.BUSY
+            worker.request_id = request_id
+            worker.borrowed = host.workload != need.workload and not host.hosted
+            worker.model = need.model
+            return Assignment(
+                host=host, worker=worker, variant=variant, borrowed=worker.borrowed,
+                concurrency=host.busy,
+                model_concurrency=self.busy_with(host, need.model), hold=hold,
+            )
+        return None
+
+    @staticmethod
+    def _only_hosted_and_unaffordable(candidates: list[tuple[Host, ResolvedVariant]], need: Need) -> bool:
+        """No machine could serve this request, a hosted API has a free worker, and none of them
+        fits its budget: waiting would not help, so it is said now."""
+        if any(not h.hosted for h, _ in candidates) or need.reserve is None:
+            return False
+        now = time.monotonic()
+        idle = [(h, v) for h, v in candidates if h.idle_worker() is not None and h.cooling_until <= now]
+        return bool(idle)
+
+    async def release(self, assignment: Assignment) -> None:
+        async with self._condition:
+            worker = assignment.worker
+            worker.state = WorkerState.IDLE
+            worker.request_id = None
+            worker.borrowed = False
+            worker.model = None
+            worker.served += 1
+            self._condition.notify_all()
+
+    async def wake(self) -> None:
+        """Called when host state changes, so queued requests re-check eligibility."""
+        async with self._condition:
+            self._condition.notify_all()
+
+    async def update(self, mutate: Callable[[], None]) -> None:
+        """Change the host list under the dispatch lock, then wake anything queued.
+
+        The published table can add, remove or re-state a host at any moment; doing it here
+        means a request is never choosing between hosts while the list is half-rewritten.
+        """
+        async with self._condition:
+            mutate()
+            self._condition.notify_all()
